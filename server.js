@@ -1,6 +1,16 @@
 #!/usr/bin/env node
 /**
- * AaGeJa Capture Service — v1.11.0 (November 2026)
+ * AaGeJa Capture Service — v1.12.0 (November 2026)
+ *
+ * v1.12.0 — screenshots from documents get a link the description step can open
+ *   - Each documents capture gets a random 128-bit picture token. /capture/status
+ *     gives each of its screens a shot_url: /shot/<job>/<token>/<folder>/<file>,
+ *     served without the X-AaGeJa-Key header, so the agent's Analyze Image block
+ *     (which cannot send a header) can show the model the picture itself. The
+ *     link works only while the capture waits for its descriptions: it stops
+ *     once the library is saved, or when the capture expires. Asked for after the Sigma run (Nov 29, 2026):
+ *     5 of 9 descriptions written from the text read on the images were wrong.
+ *   - A live capture is unchanged: no token, no shot_url, the same status.
  *
  * v1.11.0 — screenshots from documents
  *   - /capture/start with "documents" (up to 10 links to PDF files, uploaded
@@ -368,6 +378,8 @@
  *                                         library.json, zip        (key)
  *   GET  /library/:token/...              The library, for 24 hours: library.json,
  *                                         screenshots.zip and each image
+ *   GET  /shot/:id/:token/:folder/:file   A documents capture's screenshot, for the
+ *                                         description step, until the library is saved
  *
  * Start a job, then check back: a capture outlives any single HTTP request.
  * Up to CAPTURE_CONCURRENCY jobs run at once, each in its own browser; more
@@ -402,7 +414,7 @@ const { runDocuments, parseDocuments } = require('./documents');
 const png = require('./png-meta');
 const zip = require('./zip');
 
-const VERSION = '1.11.0';
+const VERSION = '1.12.0';
 const PORT = process.env.PORT || 3000;
 const CAPTURE_KEY = process.env.CAPTURE_KEY || '';
 const VOLUME = process.env.RAILWAY_VOLUME_MOUNT_PATH || '';
@@ -788,6 +800,9 @@ function publicJob(job, req) {
     screens: job.screens.map((s) => ({
       ...s,
       preview_url: b + '/capture/image/' + job.id + '/' + encodeURIComponent(s.folder) + '/' + encodeURIComponent(s.filename),
+      ...(job.mode === 'documents' && job.shot_token
+        ? { shot_url: b + '/shot/' + job.id + '/' + job.shot_token + '/' + encodeURIComponent(s.folder) + '/' + encodeURIComponent(s.filename) }
+        : {}),
     })),
     not_captured: job.not_captured.map((n) => ({ ...n, ...(n.debug_image ? { debug_preview_url: b + '/capture/image/' + job.id + '/_debug/' + n.debug_image } : {}) })),
     error: job.error || null,
@@ -1040,6 +1055,7 @@ function startDocuments(req, res, body, product, client, docs) {
   const id = crypto.randomBytes(12).toString('hex');
   const job = {
     id, status: 'queued', stage: '', created: Date.now(), mode: 'documents',
+    shot_token: crypto.randomBytes(16).toString('hex'),
     product, client, environment_url: '', size: null, mask_words: maskWords, targets: [],
     click_level: '', progress: { done: 0, total: docs.length, current: '' },
     screens: [], not_captured: [], masked: 0, blocked_requests: 0, blocked: [], trace: [], debug_image: '',
@@ -1245,6 +1261,30 @@ function whenUtc(ms) {
 
 const asciiName = (s) => String(s || '').replace(/[^\x20-\x7E]/g, '').replace(/[\/\\:*?"<>|]/g, '').replace(/\s+/g, ' ').trim() || 'Screenshots';
 
+/**
+ * v1.12.0. GET /shot/<job>/<token>/<folder>/<file>.png: one screenshot of a
+ * documents capture, for the agent's description step. Only a documents job's
+ * own screens, only with its token, and only while the capture is "captured":
+ * the link stops working once the library is saved, or when the capture expires.
+ */
+function serveShot(req, res, m) {
+  const notFound = () => send(res, 404, { error: 'Image not found. Images are removed once the library is saved, and after 24 hours.' });
+  const job = jobs.get(m[1]);
+  // Only between "captured" and the library being saved: the description step's window.
+  if (!job || job.mode !== 'documents' || !job.shot_token || job.status !== 'captured') return notFound();
+  const got = Buffer.from(m[2]);
+  const want = Buffer.from(job.shot_token);
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return notFound();
+  let folder, file;
+  try { folder = decodeURIComponent(m[3]); file = decodeURIComponent(m[4]); } catch (_) { return notFound(); }
+  const s = job.screens.find((x) => x.folder === folder && x.filename === file);
+  const f = s && path.join(WORK_DIR, job.id, s.folder, s.filename);
+  if (!f || !fs.existsSync(f)) return notFound();
+  const buf = fs.readFileSync(f);
+  res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': buf.length, 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
+  return res.end(req.method === 'HEAD' ? undefined : buf);
+}
+
 /** GET /library/<token>/<path>: a library's files, until it expires. Only the files listed here are served. */
 function serveLibrary(req, res, token, rel) {
   const id = shares.get(token);
@@ -1289,6 +1329,10 @@ const server = http.createServer(async (req, res) => {
       try { rel = decodeURIComponent(lib[2]); } catch (_) { return send(res, 404, { error: 'Not found' }); }
       return serveLibrary(req, res, lib[1], rel);
     }
+
+    // v1.12.0: a documents capture's screenshot for the description step, by its picture token (no key).
+    const shot = p.match(/^\/shot\/([a-f0-9]{24})\/([a-f0-9]{32})\/([^/]+)\/([^/]+\.png)$/);
+    if (shot && (req.method === 'GET' || req.method === 'HEAD')) return serveShot(req, res, shot);
 
     if (p.startsWith('/capture/')) {
       if (!keyOk(req)) return send(res, 401, { error: 'Missing or wrong X-AaGeJa-Key' });

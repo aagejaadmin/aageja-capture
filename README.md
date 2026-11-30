@@ -6,6 +6,8 @@ Separate from content-api so a browser's memory use never touches content produc
 
 ## Screenshots from documents (1.11.0)
 
+**1.12.0:** each documents screen in `/capture/status` has a `shot_url` the agent's Analyze Image block opens, so descriptions are written from the picture, not only from the text read on it. Live captures are unchanged.
+
 - **What:** `/capture/start` with `documents` (up to 10 links to PDF files the agent uploaded) takes the screenshots out of the files instead of capturing a live product. No environment address, no sign-in. `documents.js` does the work; the description step, `library.json`, the zip and the catalog are the same as for a live capture.
 - **Which images:** each embedded image whose shorter side is at least 100 pixels, each identical image once, not one that repeats on more than 3 pages (a logo or banner) or fills the whole page (a cover). Each keeps its own size: `library.json` says `"image_size": "original"`. At most 100 a run: a file that would go over waits for the next run, and the Library Ready screen names it.
 - **Names:** the folder is the document's title (the PDF's own title, else the file name); the screen is the heading just above the image (text larger than the body text, not a running header). `source_path` is "<title>, page <n>".
@@ -97,6 +99,7 @@ Each rule reads what any website has (menus, tabs, breadcrumbs, headings), never
 | `POST /capture/start` | yes | `{ product, client, environment_url, username, password, targets, click_level, continue_from, mask_words }` → `{ job_id, status_url }`. Username and password: both, or neither for an address that opens without signing in. `targets` blank: walk the product. `click_level`: `links` (default), `buttons` or `all`. Documents (1.11.0): `{ product, client, documents, mask_words }`, `documents` an array of up to 10 PDF links (or one per line); the environment fields are not read. |
 | `GET /capture/status/:id` | yes | Progress, then `screens[]`, `ai_input` (page text for the description step), `report_md`, `not_captured[]` |
 | `GET /capture/image/:id/:folder/:file` | yes | A captured image, for preview |
+| `GET /shot/:id/:token/:folder/:file` | no | A documents capture's screenshot (1.12.0), by the capture's own random picture token, for the agent's description step (Analyze Image cannot send a key). Given as each screen's `shot_url` in `/capture/status` for documents only. Works only while the capture is `captured`: it stops once the library is saved, or when the capture expires. |
 | `POST /capture/finalize/:id` | yes | Body: the description step's output as plain text, or `{ descriptions }` → `{ library_url, download_url, expires, summary_md, images[] }` |
 | `GET /library/:token/library.json`, `/screenshots.zip`, `/screenshots.pdf`, `/<folder>/<file>.png` | no | The library, until it expires. Nothing else is served. |
 
