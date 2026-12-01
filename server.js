@@ -1,6 +1,14 @@
 #!/usr/bin/env node
 /**
- * AaGeJa Capture Service — v1.12.0 (November 2026)
+ * AaGeJa Capture Service — v1.12.1 (November 2026)
+ *
+ * v1.12.1 — screenshots from documents: JPEG images are kept
+ *   - pdftohtml writes an image stored in the PDF as JPEG out as a .jpg file,
+ *     and 1.11.0–1.12.0 read every image as a PNG, so each JPEG was skipped:
+ *     a PDF whose screenshots were all JPEG gave "No screenshots in this file."
+ *     documents.js now reads a JPEG's size from the JPEG and turns each JPEG
+ *     it keeps into a PNG first, so every screenshot in a library is still a
+ *     PNG with its metadata. PNG images and live captures are unchanged.
  *
  * v1.12.0 — screenshots from documents get a link the description step can open
  *   - Each documents capture gets a random 128-bit picture token. /capture/status
@@ -414,7 +422,7 @@ const { runDocuments, parseDocuments } = require('./documents');
 const png = require('./png-meta');
 const zip = require('./zip');
 
-const VERSION = '1.12.0';
+const VERSION = '1.12.1';
 const PORT = process.env.PORT || 3000;
 const CAPTURE_KEY = process.env.CAPTURE_KEY || '';
 const VOLUME = process.env.RAILWAY_VOLUME_MOUNT_PATH || '';

@@ -8,6 +8,8 @@ Separate from content-api so a browser's memory use never touches content produc
 
 **1.12.0:** each documents screen in `/capture/status` has a `shot_url` the agent's Analyze Image block opens, so descriptions are written from the picture, not only from the text read on it. Live captures are unchanged.
 
+**1.12.1:** images stored in the PDF as JPEG are kept. Each is turned into a PNG, so every screenshot in a library is a PNG with its metadata. Before this, every JPEG image was skipped.
+
 - **What:** `/capture/start` with `documents` (up to 10 links to PDF files the agent uploaded) takes the screenshots out of the files instead of capturing a live product. No environment address, no sign-in. `documents.js` does the work; the description step, `library.json`, the zip and the catalog are the same as for a live capture.
 - **Which images:** each embedded image whose shorter side is at least 100 pixels, each identical image once, not one that repeats on more than 3 pages (a logo or banner) or fills the whole page (a cover). Each keeps its own size: `library.json` says `"image_size": "original"`. At most 100 a run: a file that would go over waits for the next run, and the Library Ready screen names it.
 - **Names:** the folder is the document's title (the PDF's own title, else the file name); the screen is the heading just above the image (text larger than the body text, not a running header). `source_path` is "<title>, page <n>".

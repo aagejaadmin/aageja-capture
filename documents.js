@@ -14,6 +14,12 @@
  * DECOR_PAGES pages (a logo or banner) or fills the whole page (a cover).
  * Each image keeps its own size.
  *
+ * JPEG images (1.12.1): pdftohtml writes an image stored in the PDF as JPEG
+ * out as a .jpg file, whatever -fmt says. Its size is read from the JPEG
+ * itself, and a JPEG that is kept is turned into a PNG before anything else,
+ * so every screenshot in a library is a PNG and carries its metadata. Before
+ * 1.12.1 every JPEG image was skipped ("No screenshots in this file.").
+ *
  * Names: the folder is the document's title; the screen is the heading above
  * the image (the nearest larger-than-body text on its page or before it).
  *
@@ -144,6 +150,31 @@ function nameFromUrl(url) {
     if (!n || /^[a-f0-9-]{16,}$/i.test(n.replace(/\s/g, ''))) return '';
     return n;
   } catch (_) { return ''; }
+}
+
+// ── JPEG images (1.12.1) ───────────────────────────────────────────────────
+
+/** True when the file is a JPEG. */
+function isJpeg(b) {
+  return b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+}
+
+/** A JPEG's width and height, from its frame header. Throws when it has none. */
+function jpegDimensions(b) {
+  let i = 2;
+  while (i + 8 < b.length) {
+    if (b[i] !== 0xff) { i++; continue; }
+    const m = b[i + 1];
+    if (m === 0xff) { i++; continue; }
+    if (m === 0x01 || (m >= 0xd0 && m <= 0xd8)) { i += 2; continue; }
+    if (m === 0xd9 || m === 0xda) break;
+    // Frame headers are C0–CF, except C4, C8 and CC, which are tables.
+    if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+      return { width: b.readUInt16BE(i + 7), height: b.readUInt16BE(i + 5) };
+    }
+    i += 2 + b.readUInt16BE(i + 2);
+  }
+  throw new Error('No JPEG frame header.');
 }
 
 // ── pdftohtml -xml ─────────────────────────────────────────────────────────
@@ -346,9 +377,9 @@ async function runDocuments(job, urls, outDir) {
         if (p.width && p.height && im.width >= p.width * 0.9 && im.height >= p.height * 0.9) continue;
         const f = path.resolve(dir, im.src);
         if (!f.startsWith(dir + path.sep) || !fs.existsSync(f)) continue;
-        let b, d;
-        try { b = fs.readFileSync(f); d = png.dimensions(b); } catch (_) { continue; }
-        all.push({ page: p.number, top: im.top, buf: b, w: d.width, h: d.height, hash: crypto.createHash('sha1').update(b).digest('hex') });
+        let b, d, jpeg;
+        try { b = fs.readFileSync(f); jpeg = isJpeg(b); d = jpeg ? jpegDimensions(b) : png.dimensions(b); } catch (_) { continue; }
+        all.push({ page: p.number, top: im.top, buf: b, w: d.width, h: d.height, jpeg, hash: crypto.createHash('sha1').update(b).digest('hex') });
       }
     }
     const pagesOf = {};
@@ -378,6 +409,18 @@ async function runDocuments(job, urls, outDir) {
       hashes.add(a.hash);
       const h = headingFor(headings, a.page, a.top);
       const screen = masker(h.name || title);
+      // A JPEG becomes a PNG first: every screenshot in a library is a PNG (1.12.1).
+      if (a.jpeg) {
+        const p64 = await pg.evaluate(async ({ j64 }) => {
+          const img = new Image(); img.src = 'data:image/jpeg;base64,' + j64; await img.decode();
+          const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight;
+          c.getContext('2d').drawImage(img, 0, 0);
+          return c.toDataURL('image/png').split(',')[1];
+        }, { j64: a.buf.toString('base64') });
+        a.buf = Buffer.from(p64, 'base64');
+        const d = png.dimensions(a.buf);
+        a.w = d.width; a.h = d.height;
+      }
       const b64 = a.buf.toString('base64');
       // One pass: the image at twice its size in grey, for reading, and a JPEG for the catalog.
       const prep = await pg.evaluate(async ({ b64 }) => {
