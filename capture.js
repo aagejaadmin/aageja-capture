@@ -5,7 +5,9 @@
  * take the screenshot.
  *
  * What the service does on the site, and what it does not:
- *   - The only typing is the username and password at sign-in.
+ *   - The only typing is the username and password at sign-in. When the
+ *     user signs in themselves (1.13.0, signin.js), the service types only
+ *     what they type on the live sign-in page, and nothing after Done.
  *   - What it clicks depends on the level the person chose (walk.js):
  *     links (menus, tabs and links), buttons (also buttons, dialogs and
  *     forms, left without saving) or all (also buttons that change data).
@@ -32,9 +34,11 @@ const crypto = require('node:crypto');
 const png = require('./png-meta');
 const W = require('./walk');
 const { discoverControls } = require('./discover_controls');
+const { liveSignIn } = require('./signin');
 
 const DANGER = /\b(delete|remove|deactivate|disable|archive|purge|reset|revoke|terminate|sign\s?out|sign\s?off|log\s?out|log\s?off|logout|logoff|signout|save|submit|approve|reject|decline|send|publish|unpublish|pay|purchase|buy|checkout|import|upload|assign|unassign|enrol+|register|request|launch|confirm)\b/i;
 const PASS_SEL = 'input[type="password"]';
+const CODE_SEL = 'input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="verification" i], input[id*="verification" i]';
 const USER_SEL = [
   'input[type="email"]', 'input[autocomplete="username"]',
   'input[name*="user" i]', 'input[id*="user" i]', 'input[name*="login" i]', 'input[id*="login" i]',
@@ -192,12 +196,23 @@ async function signIn(page, username, password) {
   if (!gone || (await findVisible(page, PASS_SEL))) {
     throw new CaptureError('Sign-in did not complete. Check the username and password.');
   }
-  const mfa = await findVisible(page, 'input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="verification" i], input[id*="verification" i]');
+  const mfa = await findVisible(page, CODE_SEL);
   if (mfa) throw new CaptureError('The site asked for a verification code after sign-in. This version cannot complete two-step sign-in.');
 }
 
 async function onSignInPage(page) {
   return !!(await findVisible(page, PASS_SEL));
+}
+
+async function hasCodeBox(page) {
+  return !!(await findVisible(page, CODE_SEL));
+}
+
+/** The error that stops a run when the user's own sign-in ends (1.13.0). No debug picture is taken. */
+function signedOut() {
+  const e = new CaptureError('Your sign-in ended during the capture, so the session could not be kept.');
+  e.noDebug = true;
+  return e;
 }
 
 /** First visible, safe control whose name is the step text. Exact match first, then contains. */
@@ -730,7 +745,11 @@ async function runCapture(job, creds, outDir) {
   // A run that continues an earlier walk (job.resume) keeps its file names and sites.
   const used = new Set(job.resume ? job.resume.used : []);
   const level = LEVELS.includes(job.click_level) ? job.click_level : 'links';
-  const t0 = Date.now();
+  // The 45-minute walk counts from the start of the run, or from Done when
+  // the user signs in themselves.
+  let t0 = Date.now();
+  // "I'll sign in myself" (1.13.0): no username or password; signin.js.
+  const selfSignIn = job.sign_in === 'self';
   const masker = (s) => maskString(s, words);
   let popup = false;
   // guard: on after the first sign-in. acting: true only while the service
@@ -785,7 +804,13 @@ async function runCapture(job, creds, outDir) {
     });
     page = await context.newPage();
     page.setDefaultTimeout(15000);
-    context.on('page', (p) => { if (p !== page) { popup = true; p.close().catch(() => {}); } });
+    context.on('page', (p) => {
+      if (p !== page) {
+        popup = true;
+        if (job._signin) job._signin.popup = true;
+        p.close().catch(() => {});
+      }
+    });
     // Leaving a page is always allowed; anything else the browser asks is
     // answered no, except while the "all" level presses a data-changing button.
     page.on('dialog', (d) => ((d.type() === 'beforeunload' || state.acceptDialogs) ? d.accept() : d.dismiss()).catch(() => {}));
@@ -838,6 +863,7 @@ async function runCapture(job, creds, outDir) {
 
     job.stage = 'signing in';
     const hasCreds = !!(creds.username || creds.password);
+    const signsIn = hasCreds || selfSignIn;
     let opened = '';
     try {
       await acting(async () => {
@@ -847,12 +873,18 @@ async function runCapture(job, creds, outDir) {
       opened = page.url();
       await note('opened environment');
       if (hasCreds) await signInUnguarded();
-      else if (await onSignInPage(page)) {
+      else if (selfSignIn) {
+        // The user signs in on the live page; the read-only blocking is off
+        // until Done, as it is during the service's own sign-in.
+        await liveSignIn(job, page, size, { onSignInPage, hasCodeBox, settle, CaptureError });
+        t0 = Date.now();
+      } else if (await onSignInPage(page)) {
         throw new CaptureError('The address opened a sign-in page. Enter the username and password for the environment.');
       }
     } catch (e) {
       await note('sign-in failed');
-      job.debug_image = await debugShot();
+      // No picture of a sign-in page when the user signs in themselves.
+      if (!selfSignIn) job.debug_image = await debugShot();
       throw e;
     }
     let home = page.url();
@@ -871,7 +903,7 @@ async function runCapture(job, creds, outDir) {
     const pathKey = (u) => { try { const x = new URL(u); return x.host.toLowerCase() + x.pathname.replace(/\/+$/, '').toLowerCase(); } catch (_) { return ''; } };
     const entered = new URL(job.environment_url);
     const atRoot = entered.pathname.replace(/\/+$/, '') === '';
-    const signInHere = (hasCreds && pathKey(opened) === pathKey(entered.href)) ||
+    const signInHere = (signsIn && pathKey(opened) === pathKey(entered.href)) ||
       /(^|[/_.-])(log-?in|log-?on|sign-?in|sign-?on|sso|auth)([/_.-]|$)/i.test(entered.pathname);
     const startHere = !atRoot && !signInHere && !job.resume;
     if (startHere && pathKey(home) !== pathKey(entered.href)) {
@@ -889,7 +921,7 @@ async function runCapture(job, creds, outDir) {
         if (e instanceof CaptureError) throw e;
         throw new CaptureError('After sign-in, the URL you entered did not open. Check that it opens in a browser once you are signed in.');
       }
-      if (hasCreds && (await onSignInPage(page))) throw new CaptureError('After sign-in, the URL you entered showed the sign-in page again. Check that it opens in a browser once you are signed in.');
+      if (signsIn && (await onSignInPage(page))) throw new CaptureError('After sign-in, the URL you entered showed the sign-in page again. Check that it opens in a browser once you are signed in.');
       await note('opened the URL entered');
       home = page.url();
       allowedHosts.add(new URL(home).host);
@@ -918,6 +950,8 @@ async function runCapture(job, creds, outDir) {
     // is named by what it shows instead.
     const siteWords = new Set(String(await page.title().catch(() => '')).split(/\s+[-–—|·•»]\s+|:\s+/).slice(1).map((x) => x.trim().toLowerCase()).filter(Boolean));
     const nameFromTitle = (t) => { const n = titleName(t); return n && !siteWords.has(n.toLowerCase()) ? n : ''; };
+    // The page the user signed in on: a screen there with a password box means their sign-in ended.
+    const loginKey = selfSignIn ? pathKey(opened) : '';
 
     // "/" or the environment address itself means the page reached after sign-in.
     const isHome = (t) => t.raw === '/' || (t.url && t.url.replace(/\/+$/, '') === job.environment_url.replace(/\/+$/, ''));
@@ -954,6 +988,7 @@ async function runCapture(job, creds, outDir) {
       const base = [slug(job.product, 30) || 'product', folder, slug(screenName) || 'page'].join('_');
       let filename = base + '.png';
       for (let i = 2; used.has(folder + '/' + filename); i++) filename = base + '-' + i + '.png';
+      if (loginKey && pathKey(page.url()) === loginKey && (await onSignInPage(page))) throw signedOut();
       const buf = await page.screenshot({ type: 'png', fullPage: false, animations: 'disabled', caret: 'hide' });
       const dim = png.dimensions(buf);
       if (dim.width !== size.width || dim.height !== size.height) {
@@ -997,7 +1032,7 @@ async function runCapture(job, creds, outDir) {
           await signInUnguarded();
           keepOpen = await open(t);
           if (await onSignInPage(page)) throw new CaptureError('The site showed its sign-in page again after signing in. The session could not be kept.');
-        }
+        } else if (selfSignIn && (await onSignInPage(page))) throw signedOut();
         if (!allowedHosts.has(new URL(page.url()).host)) throw new CaptureError('This step left the environment for another site, so it was not captured.');
 
         const stillLoading = await waitForQuiet(page);
@@ -1032,7 +1067,7 @@ async function runCapture(job, creds, outDir) {
       } catch (e) {
         const refused = e.userMessage && /could change data|different site|error message/.test(e.userMessage);
         const entry = { target: t.raw, reason: e.userMessage || ('The page could not be captured: ' + String(e.message || e).split('\n')[0].slice(0, 200)) };
-        if (!refused) { await note('failed ' + t.raw); entry.debug_image = await debugShot(); }
+        if (!refused && !e.noDebug) { await note('failed ' + t.raw); entry.debug_image = await debugShot(); }
         job.not_captured.push(entry);
       }
       job.progress.done++;
@@ -1184,6 +1219,7 @@ async function runCapture(job, creds, outDir) {
         });
         await go();
         if (await onSignInPage(page)) {
+          if (selfSignIn) throw signedOut();
           if (!hasCreds) throw new Skip('signin');
           // The session ended (a timeout, or a link that signed out): sign in once more.
           await note('found sign-in page');

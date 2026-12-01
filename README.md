@@ -4,6 +4,16 @@ Server side of the **Screenshot Library Builder** agent. Signs in to a product's
 
 Separate from content-api so a browser's memory use never touches content production.
 
+## The user signs in themselves (1.13.0)
+
+- **What:** `/capture/start` with `"sign_in": "self"` and no username or password. The service opens the environment address, and the user signs in on the platform's own page, shown live from the capture's browser (`signin.js`), then clicks Done. The capture carries on in that browser. Covers verification codes, phone approvals, single sign-on and "Just a moment…" checks.
+- **While it waits:** `/capture/status` answers `status: "sign_in"`, a `status_line` with the minutes left, and `sign_in_url`. The link carries a random 128-bit key and works only while that capture waits for sign-in; it stops at Done, at the time limit, or when the run ends. The key and the live picture are kept in memory only, never in `job.json` or on disk.
+- **The page:** a note on what is and is not kept, the live picture (a JPEG of the page each time the page asks, at most four a second), and Done. Clicks, typed keys, pasted text and scrolling go to the page in order. Done passes once no password box or verification-code box shows.
+- **Time limit:** `SIGNIN_WAIT_MINUTES` (default 10). Then the run stops: "No one signed in within 10 minutes. Run the agent again." The 45-minute walk counts from Done.
+- **No picture of a sign-in page:** no debug picture is taken during the user's sign-in, and a sign-in page met later is never captured. If the user's sign-in ends during the capture, the run stops with what it has; a walk keeps its Continue link, and the Continue run asks the user to sign in again.
+- **Not shown:** a sign-in that opens a new window (it is closed, as always; the page says so). Password-manager autofill does not reach the live picture; copy and paste does.
+- Library Ready's "Change the sandbox password" step shows only when a password was entered.
+
 ## Screenshots from documents (1.11.0)
 
 **1.12.0:** each documents screen in `/capture/status` has a `shot_url` the agent's Analyze Image block opens, so descriptions are written from the picture, not only from the text read on it. Live captures are unchanged.
@@ -88,6 +98,7 @@ Each rule reads what any website has (menus, tabs, breadcrumbs, headings), never
   - `RETENTION_HOURS`: optional. Defaults to 24. How long a job and its library are kept.
   - `CAPTURE_ALLOW_LOCAL`: never set on Railway. Set to `1` only on a test machine, to allow `http://` and local addresses.
   - `CAPTURE_CONCURRENCY`: optional. Defaults to 10. Captures that run at the same time.
+  - `SIGNIN_WAIT_MINUTES`: optional. Defaults to 10. How long a capture waits for a user who signs in themselves (1.13.0).
   - `WORK_DIR`: optional. Defaults to `<volume>/capture` when a volume is attached, else `/tmp/capture`.
   - `GITHUB_TOKEN`: no longer used from 1.3.0. Delete it.
 - Railway does not redeploy on a variable change by itself. Click the "Changes" badge to deploy.
@@ -98,10 +109,11 @@ Each rule reads what any website has (menus, tabs, breadcrumbs, headings), never
 | Route | Key | What it does |
 |---|---|---|
 | `GET /health` | no | Status |
-| `POST /capture/start` | yes | `{ product, client, environment_url, username, password, targets, click_level, continue_from, mask_words }` → `{ job_id, status_url }`. Username and password: both, or neither for an address that opens without signing in. `targets` blank: walk the product. `click_level`: `links` (default), `buttons` or `all`. Documents (1.11.0): `{ product, client, documents, mask_words }`, `documents` an array of up to 10 PDF links (or one per line); the environment fields are not read. |
-| `GET /capture/status/:id` | yes | Progress, then `screens[]`, `ai_input` (page text for the description step), `report_md`, `not_captured[]` |
+| `POST /capture/start` | yes | `{ product, client, environment_url, username, password, targets, click_level, continue_from, mask_words }` → `{ job_id, status_url }`. Username and password: both, or neither for an address that opens without signing in. `sign_in`: `self` (1.13.0) with no username or password, for the user to sign in themselves. `targets` blank: walk the product. `click_level`: `links` (default), `buttons` or `all`. Documents (1.11.0): `{ product, client, documents, mask_words }`, `documents` an array of up to 10 PDF links (or one per line); the environment fields are not read. |
+| `GET /capture/status/:id` | yes | Progress, then `screens[]`, `ai_input` (page text for the description step), `report_md`, `not_captured[]`. With `sign_in` self: `sign_in_url` while `status` is `sign_in` (1.13.0). |
 | `GET /capture/image/:id/:folder/:file` | yes | A captured image, for preview |
 | `GET /shot/:id/:token/:folder/:file` | no | A documents capture's screenshot (1.12.0), by the capture's own random picture token, for the agent's description step (Analyze Image cannot send a key). Given as each screen's `shot_url` in `/capture/status` for documents only. Works only while the capture is `captured`: it stops once the library is saved, or when the capture expires. |
+| `GET /signin/:id/:key` and `/frame`, `POST /input`, `POST /done` | no | The page where the user signs in themselves (1.13.0), by the sign-in link's own key. Works only while that capture waits for sign-in. |
 | `POST /capture/finalize/:id` | yes | Body: the description step's output as plain text, or `{ descriptions }` → `{ library_url, download_url, expires, summary_md, images[] }` |
 | `GET /library/:token/library.json`, `/screenshots.zip`, `/screenshots.pdf`, `/<folder>/<file>.png` | no | The library, until it expires. Nothing else is served. |
 
@@ -109,7 +121,7 @@ Each rule reads what any website has (menus, tabs, breadcrumbs, headings), never
 
 ## Rules the code enforces
 
-- **Credentials:** optional (an address that opens without signing in needs none). When given, they arrive with each run, are used in the browser only, and are never written, logged or returned. A key in the address's query string is never written to the library: it records page paths only. The agent tells the person running it that the password stays in MindStudio's run history and to change it after the capture.
+- **Credentials:** optional (an address that opens without signing in needs none). When given, they arrive with each run, are used in the browser only, and are never written, logged or returned. A key in the address's query string is never written to the library: it records page paths only. The agent tells the person running it that the password stays in MindStudio's run history and to change it after the capture. With `sign_in` self no credentials reach the service at all: what the user types on the live sign-in page goes to the page as key presses and is never written, logged or returned.
 - **What it does on the site** depends on `click_level` (The walk, above). Below `all`:
   - Menu steps, links and web addresses containing words that change data (delete, save, submit, sign out and similar) are refused before anything is clicked.
   - After sign-in, the browser refuses every request that would write data (The walk, Never written), and form posts that load a new page when the service did not start them.

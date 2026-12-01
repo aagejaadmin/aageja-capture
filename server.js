@@ -1,6 +1,27 @@
 #!/usr/bin/env node
 /**
- * AaGeJa Capture Service — v1.12.1 (November 2026)
+ * AaGeJa Capture Service — v1.13.0 (December 2026)
+ *
+ * v1.13.0 — "I'll sign in myself"
+ *   - /capture/start with "sign_in": "self" (and no username or password):
+ *     the user signs in on the platform's own page, shown live from the
+ *     capture's browser, then clicks Done; the capture carries on in that
+ *     browser. Covers verification codes, phone approvals, single sign-on and
+ *     "Just a moment…" checks, which the service's own sign-in cannot do.
+ *     signin.js waits and serves the page.
+ *   - While it waits, status is "sign_in" and the status answer has
+ *     sign_in_url: /signin/<job>/<key>, opened without the X-AaGeJa-Key
+ *     header, with a random 128-bit key that works only while that capture
+ *     waits for sign-in. The key and the live picture are kept in memory only.
+ *   - SIGNIN_WAIT_MINUTES (default 10): with no Done by then, the run stops.
+ *     The 45-minute walk counts from Done.
+ *   - No debug picture is taken during the user's sign-in or of a sign-in
+ *     page met later. If their sign-in ends during the capture, the run
+ *     stops with what it has (a walk keeps its Continue link).
+ *   - Library Ready's "Change the sandbox password" step shows only when a
+ *     password was entered.
+ *   - A capture that signs in with a username and password, or needs no
+ *     sign-in, is otherwise unchanged; documents are unchanged.
  *
  * v1.12.1 — screenshots from documents: JPEG images are kept
  *   - pdftohtml writes an image stored in the PDF as JPEG out as a .jpg file,
@@ -421,8 +442,9 @@ const { buildCatalogue } = require('./pdf');
 const { runDocuments, parseDocuments } = require('./documents');
 const png = require('./png-meta');
 const zip = require('./zip');
+const { signInPageHtml, signInEndedHtml } = require('./signin');
 
-const VERSION = '1.12.1';
+const VERSION = '1.13.0';
 const PORT = process.env.PORT || 3000;
 const CAPTURE_KEY = process.env.CAPTURE_KEY || '';
 const VOLUME = process.env.RAILWAY_VOLUME_MOUNT_PATH || '';
@@ -558,7 +580,7 @@ function walkMd(job) {
   if (w.stopped === 'limit') out.push('', 'It stopped at the limit of ' + MAX_SCREENS + ' screenshots a run.' + left);
   else if (w.stopped === 'time') out.push('', 'It stopped after 45 minutes.' + left);
   else if (w.stopped === 'tries') out.push('', 'It stopped after trying 600 screens.' + left);
-  else if (w.stopped === 'session') out.push('', 'It stopped because the site kept showing its sign-in page.');
+  else if (w.stopped === 'session') out.push('', job.sign_in === 'self' ? 'It stopped because your sign-in ended.' + left : 'It stopped because the site kept showing its sign-in page.');
   else if (w.stopped === 'failures') out.push('', 'It stopped early: ' + (w.recent_failed || 6) + ' of the last 10 screens it tried could not be opened (see Not captured).' + left);
   const held = Object.entries(w.held || {});
   if (held.length) {
@@ -628,7 +650,7 @@ function verdictMd(job, remaining, link, when) {
     : w.stopped === 'limit' ? 'It stopped at the limit of ' + MAX_SCREENS + ' screenshots a run.'
     : w.stopped === 'tries' ? 'It stopped after trying 600 screens.'
     : w.stopped === 'failures' ? 'It stopped early because most of its clicks were failing.'
-    : w.stopped === 'session' ? 'It stopped because the site kept showing its sign-in page.'
+    : w.stopped === 'session' ? (job.sign_in === 'self' ? 'It stopped because your sign-in ended.' : 'It stopped because the site kept showing its sign-in page.')
     : 'It stopped clicking on some screens after 3 failed clicks in a row.';
   const out = ['**Not finished.** ' + why];
   const pages = w.pages || [];
@@ -781,7 +803,16 @@ function statusLine(job) {
     const n = job.progress ? job.progress.done : 0;
     return n + ' screenshot' + (n === 1 ? '' : 's') + ' so far.';
   }
+  if (job.status === 'sign_in' && job._signin) {
+    const m = Math.max(1, Math.ceil((job._signin.deadline - Date.now()) / 60000));
+    return 'Waiting for you to sign in (' + nWord(m, 'minute', 'minutes') + ' left).';
+  }
   return '';
+}
+
+/** The sign-in link while a capture waits for the user to sign in (1.13.0). */
+function signInUrl(job, req) {
+  return job.status === 'sign_in' && job._signin ? baseUrl(req) + '/signin/' + job.id + '/' + job._signin.token : '';
 }
 
 function publicJob(job, req) {
@@ -792,6 +823,7 @@ function publicJob(job, req) {
     stage: job.stage,
     queue_position: job.status === 'queued' ? queue.indexOf(job) + 1 : 0,
     status_line: statusLine(job),
+    ...(job.sign_in === 'self' ? { sign_in: 'self', sign_in_url: signInUrl(job, req) } : {}),
     progress: job.progress,
     product: job.product,
     client: job.client,
@@ -878,7 +910,7 @@ function saveJob(job) {
   try {
     fs.mkdirSync(path.join(WORK_DIR, job.id), { recursive: true });
     const tmp = jobFile(job.id) + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(job, (k, v) => (k === '_creds' ? undefined : v)));
+    fs.writeFileSync(tmp, JSON.stringify(job, (k, v) => (k === '_creds' || k === '_signin' ? undefined : v)));
     fs.renameSync(tmp, jobFile(job.id));
   } catch (e) {
     console.error('[job ' + job.id + '] record not written: ' + String(e && e.message || e).split('\n')[0]);
@@ -894,7 +926,7 @@ function loadJobs() {
     if (!job || job.id !== id) continue;
     // Queued or running when the service stopped: it cannot carry on without
     // the password, which was never written down.
-    if (job.status === 'queued' || job.status === 'running') {
+    if (job.status === 'queued' || job.status === 'running' || job.status === 'sign_in') {
       job.error = job.status === 'queued'
         ? 'The capture service restarted before your capture started. Run the agent again.'
         : 'The capture service restarted during your capture. Run the agent again.';
@@ -982,10 +1014,16 @@ async function start(req, res) {
   const username = String(body.username || '');
   const password = String(body.password || '');
   if (!product) throw new CaptureError('Product name is required');
+  // "I'll sign in myself" (1.13.0): blank, or "self".
+  const signIn = String(body.sign_in || '').trim().toLowerCase();
+  if (signIn && signIn !== 'self') throw new CaptureError('Sign-in must be blank or self.');
+  const selfSignIn = signIn === 'self';
   // Screenshots from documents (1.11.0): no environment and no sign-in.
   const docs = parseDocuments(body.documents);
+  if (docs.length && selfSignIn) throw new CaptureError('Screenshots from documents need no sign-in. Leave Sign-in blank.');
   if (docs.length) return startDocuments(req, res, body, product, client, docs);
   if (Array.isArray(body.documents)) throw new CaptureError('No PDF file was received. Upload the files again.');
+  if (selfSignIn && (username.trim() || password)) throw new CaptureError('Leave the username and password blank when you sign in yourself.');
   // Both, or neither for an address that opens without signing in.
   if (!!username.trim() !== !!password) throw new CaptureError('Enter both the username and the password, or leave both blank if the address opens the product without signing in.');
   const env = await checkEnvironment(body.environment_url);
@@ -1024,6 +1062,10 @@ async function start(req, res) {
     background_requests: 0, background: [],
     _creds: { username, password },
   };
+  // Not secret: whether the user signs in themselves, and whether a password
+  // was entered (Library Ready's "Change the sandbox password" step).
+  if (selfSignIn) job.sign_in = 'self';
+  if (password) job.used_password = true;
   if (earlier) {
     // This run's library starts as a copy of the earlier one, so it does not
     // depend on the earlier run's links staying up.
@@ -1233,9 +1275,9 @@ async function finalize(req, res, job) {
     (earlier ? ' from all runs. Replaces any earlier download.' : ''), '');
   if (pdf) md.push('**Catalog:** [' + mdCell(job.product) + ' screenshots (PDF)](' + job.library.pdf_url + '): each screenshot with its name and description', '');
   md.push('Download within 24 hours (by ' + when + ').', '',
-    '**Next steps**', '',
+    job.used_password ? '**Next steps**' : '**Next step**', '',
     '1. Unzip and upload the folder to a public link: a GitHub folder, a web folder, or a file listing the image links. The Storyboard and Lab Guide Developer uses this link to embed the screenshots, so share it with everyone building courses on this product.',
-    '2. Change the sandbox password.', '');
+    ...(job.used_password ? ['2. Change the sandbox password.'] : []), '');
   const notes = [];
   if (job.walk && job.walk.stopped === 'failures') notes.push('it stopped early because most clicks were failing');
   const heldAreas = job.walk ? Object.keys(job.walk.held || {}).length : 0;
@@ -1320,6 +1362,46 @@ function serveLibrary(req, res, token, rel) {
   return res.end(req.method === 'HEAD' ? undefined : buf);
 }
 
+/**
+ * /signin/<job>/<key>[/frame|/input|/done] (1.13.0): the page where the user
+ * signs in themselves, by the sign-in link's own key (no service key). It
+ * works only while that capture waits for sign-in. Nothing is logged.
+ */
+async function serveSignIn(req, res, m, url) {
+  const job = jobs.get(m[1]);
+  const s = job && job.status === 'sign_in' && job._signin;
+  const got = Buffer.from(m[2]);
+  const ok = s && Date.now() < s.deadline && got.length === Buffer.byteLength(s.token) && crypto.timingSafeEqual(got, Buffer.from(s.token));
+  const what = m[3] || 'page';
+  if (what === 'page') {
+    if (req.method !== 'GET') return send(res, 405, { error: 'Method not allowed' });
+    const nonce = crypto.randomBytes(16).toString('base64');
+    const html = ok ? signInPageHtml(job, nonce) : signInEndedHtml(nonce);
+    res.writeHead(ok ? 200 : 404, {
+      'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS,
+      'Content-Security-Policy': "default-src 'none'; img-src blob:; connect-src 'self'; script-src 'nonce-" + nonce + "'; style-src 'nonce-" + nonce + "' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    });
+    return res.end(html);
+  }
+  if (!ok) return send(res, 404, { error: 'This sign-in link has ended.' });
+  const left = String(Math.max(0, Math.round((s.deadline - Date.now()) / 1000)));
+  if (what === 'frame' && req.method === 'GET') {
+    const f = await s.frame();
+    const head = { 'Cache-Control': 'no-store', ...SECURITY_HEADERS, 'X-Left': left, 'X-Popup': s.popup ? '1' : '0' };
+    if (!f) { res.writeHead(503, head); return res.end(); }
+    const after = Number(url.searchParams.get('seq')) || 0;
+    if (f.seq <= after) { res.writeHead(204, { ...head, 'X-Seq': String(f.seq) }); return res.end(); }
+    res.writeHead(200, { ...head, 'Content-Type': 'image/jpeg', 'Content-Length': f.buf.length, 'X-Seq': String(f.seq) });
+    return res.end(f.buf);
+  }
+  if (what === 'input' && req.method === 'POST') {
+    const done = await s.input(parseJson(await readBody(req, 4096)));
+    return send(res, 200, { ok: !!done });
+  }
+  if (what === 'done' && req.method === 'POST') return send(res, 200, await s.done());
+  return send(res, 405, { error: 'Method not allowed' });
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://x');
@@ -1341,6 +1423,10 @@ const server = http.createServer(async (req, res) => {
     // v1.12.0: a documents capture's screenshot for the description step, by its picture token (no key).
     const shot = p.match(/^\/shot\/([a-f0-9]{24})\/([a-f0-9]{32})\/([^/]+)\/([^/]+\.png)$/);
     if (shot && (req.method === 'GET' || req.method === 'HEAD')) return serveShot(req, res, shot);
+
+    // v1.13.0: the user's own sign-in, by the sign-in link's key (no service key).
+    const si = p.match(/^\/signin\/([a-f0-9]{24})\/([a-f0-9]{32})(?:\/(frame|input|done))?$/);
+    if (si) return await serveSignIn(req, res, si, url);
 
     if (p.startsWith('/capture/')) {
       if (!keyOk(req)) return send(res, 401, { error: 'Missing or wrong X-AaGeJa-Key' });
