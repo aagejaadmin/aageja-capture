@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 /**
- * AaGeJa Capture Service — v1.13.0 (December 2026)
+ * AaGeJa Capture Service — v1.13.1 (December 2026)
+ *
+ * v1.13.1 — Google Drive in the READ ME
+ *   - content-api v3.19 reads a Google Drive folder shared as "Anyone with
+ *     the link". READ ME.txt now lists Google Drive first and says to paste
+ *     the folder's link for Google Drive or GitHub. SharePoint and OneDrive
+ *     still cannot be used. Text only; nothing else changes.
  *
  * v1.13.0 — "I'll sign in myself"
  *   - /capture/start with "sign_in": "self" (and no username or password):
@@ -444,7 +450,7 @@ const png = require('./png-meta');
 const zip = require('./zip');
 const { signInPageHtml, signInEndedHtml } = require('./signin');
 
-const VERSION = '1.13.0';
+const VERSION = '1.13.1';
 const PORT = process.env.PORT || 3000;
 const CAPTURE_KEY = process.env.CAPTURE_KEY || '';
 const VOLUME = process.env.RAILWAY_VOLUME_MOUNT_PATH || '';
@@ -1199,8 +1205,8 @@ async function finalize(req, res, job) {
     'To use these screenshots in storyboards and lab guides:',
     '',
     '1. Unzip this file. Keep the folders as they are. library.json lists every screenshot with its description; the Storyboard and Lab Guide Developer reads it.',
-    '2. Upload everything to a folder anyone can open by link: a public GitHub repository, a public Amazon S3 or Google Cloud Storage bucket, or a public web folder. Google Drive, SharePoint and OneDrive cannot be used: storyboards and slide decks cannot open images from them by link.',
-    '3. In the Storyboard and Lab Guide Developer, paste the link into the Screenshot Library URL field: for GitHub, the link to the folder; for anywhere else, the link to library.json in it. Use the same link for every storyboard and lab guide that needs these screenshots.',
+    '2. Upload everything to a folder anyone can open by link: a Google Drive folder shared as "Anyone with the link" (Viewer), a public GitHub repository, a public Amazon S3 or Google Cloud Storage bucket, or a public web folder. SharePoint and OneDrive cannot be used yet.',
+    '3. In the Storyboard and Lab Guide Developer, paste the link into the Screenshot Library URL field: for Google Drive or GitHub, the link to the folder; for anywhere else, the link to library.json in it. Use the same link for every storyboard and lab guide that needs these screenshots.',
     '',
   ].join('\r\n'), 'utf8');
   // How the capture went, for every run in this library: the PDF holds all of

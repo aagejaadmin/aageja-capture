@@ -86,9 +86,9 @@ Each rule reads what any website has (menus, tabs, breadcrumbs, headings), never
 - **Download:** `…/library/<token>/screenshots.zip`: the images in their folders, `library.json`, `screenshot-catalog.pdf` and a `READ ME.txt`.
 - **Library Ready (1.6.0):** the summary is short: the download and how to put it in the customer's own folder, the PDF, when the links stop, counts of what was not captured or needs checking, and the Continue link. The screenshots and the full report are in the PDF; they are on the screen only if the PDF could not be made.
 - **Catalog (1.6.0):** `…/library/<token>/screenshots.pdf`: every screenshot with its name and description, then how the capture went. Made from a smaller JPEG copy of each screenshot.
-- **To keep the screenshots,** the customer unzips the download and uploads it to a folder anyone can open by link: a public GitHub repository, a public Amazon S3 or Google Cloud Storage bucket, or a public web folder. In `library.json` each image's link is relative to the file (`home/x.png`), so it still works there. Then they paste that folder's link (GitHub) or the link to its `library.json` (anywhere else) into the Storyboard and Lab Guide Developer.
-- Google Drive, SharePoint and OneDrive cannot be used: storyboards and slide decks cannot open images from them by link.
-- No account or key of AaGeJa's touches a customer's storage. (Saving straight to GitHub, S3 or Google Cloud Storage was built and is kept on the `capture-storage-options` branch, not deployed.)
+- **To keep the screenshots,** the customer unzips the download and uploads it to a folder anyone can open by link: a Google Drive folder shared as "Anyone with the link" (Viewer), a public GitHub repository, a public Amazon S3 or Google Cloud Storage bucket, or a public web folder. In `library.json` each image's link is relative to the file (`home/x.png`), so it still works there. Then they paste that folder's link (Google Drive or GitHub) or the link to its `library.json` (anywhere else) into the Storyboard and Lab Guide Developer.
+- Google Drive works from content-api v3.19 (1.13.1 READ ME). SharePoint and OneDrive cannot be used yet.
+- No account or key of AaGeJa's touches a customer's storage, with one exception: content-api's Google API key lists a Google Drive folder the customer has shared by link, and reads nothing else. (Saving straight to GitHub, S3 or Google Cloud Storage was built and is kept on the `capture-storage-options` branch, not deployed.)
 
 ## Railway
 
