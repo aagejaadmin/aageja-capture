@@ -1,6 +1,32 @@
 #!/usr/bin/env node
 /**
- * AaGeJa Capture Service — v1.13.1 (December 2026)
+ * AaGeJa Capture Service — v1.14.0 (December 2026)
+ *
+ * v1.14.0 — fewer repeats, pages that did not load, and a browser sites accept
+ *   - The browser is the full Chromium with the flag that tells pages it is
+ *     automated turned off (Cloudflare's check on Make's sign-in page refused
+ *     1.13.0's headless build, 1 Dec 2026). CAPTURE_HEADED=1 runs it with a
+ *     window on a virtual screen (Xvfb). capture.js launchBrowser.
+ *   - Repeats (Sigma run, 1 Dec 2026: the same menu or panel captured again
+ *     on each page). A menu, list or panel opened on top of a page, and a
+ *     dialog, are judged by their own content: exactly the same content as
+ *     one already captured, on any page, is not kept again: what was not on
+ *     screen before the click (its headings, controls and text) must match
+ *     exactly. Times in words ("an hour ago") count as the same. A walk
+ *     screenshot that is the same picture as one already kept of the same
+ *     page address is not kept, but what is on it is still opened. Nothing
+ *     else is dropped: a tab, or a page whose content changed, is judged as
+ *     in 1.13.0.
+ *   - A page that is still loading after up to 19 seconds (no text of its
+ *     own, no large picture, a loading sign still showing, thin bars
+ *     included) is not kept; the report names it and the requests refused
+ *     while it was open. A page that is only sparse is kept, as in 1.13.0.
+ *     A page that is little more than an error message is caught wherever
+ *     the message sits ("We've encountered an error!").
+ *   - Each refused request is listed with the reason: the rule, the word,
+ *     and for GraphQL the operation names (never the body or its values).
+ *   - Live captures get shot_url picture links, as documents do, so the
+ *     agent can describe live screenshots from the picture (config v1.7.0).
  *
  * v1.13.1 — Google Drive in the READ ME
  *   - content-api v3.19 reads a Google Drive folder shared as "Anyone with
@@ -46,6 +72,7 @@
  *     once the library is saved, or when the capture expires. Asked for after the Sigma run (Nov 29, 2026):
  *     5 of 9 descriptions written from the text read on the images were wrong.
  *   - A live capture is unchanged: no token, no shot_url, the same status.
+ *     (From 1.14.0 live captures get picture links too.)
  *
  * v1.11.0 — screenshots from documents
  *   - /capture/start with "documents" (up to 10 links to PDF files, uploaded
@@ -450,7 +477,7 @@ const png = require('./png-meta');
 const zip = require('./zip');
 const { signInPageHtml, signInEndedHtml } = require('./signin');
 
-const VERSION = '1.13.1';
+const VERSION = '1.14.0';
 const PORT = process.env.PORT || 3000;
 const CAPTURE_KEY = process.env.CAPTURE_KEY || '';
 const VOLUME = process.env.RAILWAY_VOLUME_MOUNT_PATH || '';
@@ -626,6 +653,10 @@ function walkMd(job) {
   if (rows.length) out.push('**Not clicked**', '', ...rows, '');
   const kept = [];
   if (Object.keys(w.errors || {}).length) kept.push('- **Showed the site\'s error message, so not kept, and nothing on it was opened:** ' + listOf(w.errors, 30));
+  if (Object.keys(w.unloaded || {}).length) {
+    kept.push('- **Did not finish loading, so not kept, and nothing on it was opened:** ' + listOf(w.unloaded, 30));
+    if ((w.unloaded_refused || []).length) kept.push('- **Requests the browser had refused while those pages were open:** ' + w.unloaded_refused.map(mdCell).join('; '));
+  }
   if (w.same) kept.push('- **The same as a screen already captured, so not kept again:** ' + w.same);
   if (kept.length) out.push('**Opened, but not kept**', '', ...kept, '');
   return out.join('\n');
@@ -706,7 +737,7 @@ function reportMd(job) {
   const lvl = job.walk ? job.walk.level : (job.click_level || 'links');
   if (job.blocked && job.blocked.length) {
     out.push('**Refused: requests that would change data**', '',
-      'The browser stopped ' + job.blocked_requests + ' request' + (job.blocked_requests === 1 ? '' : 's') + ' of these kinds before they reached the site:', '');
+      'The browser stopped ' + job.blocked_requests + ' request' + (job.blocked_requests === 1 ? '' : 's') + ' of these kinds before they reached the site, each with the reason it was refused:', '');
     for (const r of job.blocked) out.push('- ' + mdCell(r));
     out.push('');
   }
@@ -846,7 +877,7 @@ function publicJob(job, req) {
     screens: job.screens.map((s) => ({
       ...s,
       preview_url: b + '/capture/image/' + job.id + '/' + encodeURIComponent(s.folder) + '/' + encodeURIComponent(s.filename),
-      ...(job.mode === 'documents' && job.shot_token
+      ...(job.shot_token
         ? { shot_url: b + '/shot/' + job.id + '/' + job.shot_token + '/' + encodeURIComponent(s.folder) + '/' + encodeURIComponent(s.filename) }
         : {}),
     })),
@@ -859,7 +890,7 @@ function publicJob(job, req) {
     blocked: job.blocked,
     background: job.background,
     library: job.library || null,
-    walk: job.walk ? { level: job.walk.level, mode: job.walk.mode, stopped: job.walk.stopped, tried: job.walk.tried, unchanged: job.walk.nochange, same: job.walk.same || 0, error_pages: Object.keys(job.walk.errors || {}).length, not_reached: job.walk.left, failed: job.walk.failed } : null,
+    walk: job.walk ? { level: job.walk.level, mode: job.walk.mode, stopped: job.walk.stopped, tried: job.walk.tried, unchanged: job.walk.nochange, same: job.walk.same || 0, error_pages: Object.keys(job.walk.errors || {}).length, not_loaded: Object.keys(job.walk.unloaded || {}).length, not_reached: job.walk.left, failed: job.walk.failed } : null,
   };
 }
 
@@ -1066,6 +1097,9 @@ async function start(req, res) {
     progress: { done: 0, total: targets.length || 1, current: '' },
     screens: [], not_captured: [], masked: 0, blocked_requests: 0, blocked: [], trace: [], debug_image: '',
     background_requests: 0, background: [],
+    // A picture link for each screenshot, for the description step (1.14.0:
+    // live captures too, as documents since 1.12.0).
+    shot_token: crypto.randomBytes(16).toString('hex'),
     _creds: { username, password },
   };
   // Not secret: whether the user signs in themselves, and whether a password
@@ -1216,6 +1250,7 @@ async function finalize(req, res, job) {
     run: job.runs || 1, md: reportMd(job),
     check: job.screens.filter((x) => x.warning).length,
     errors: w0 ? Object.keys(w0.errors || {}).length : 0,
+    unloaded: w0 ? Object.keys(w0.unloaded || {}).length : 0,
   };
   const reports = (prior.reports || []).concat([thisRun]);
   job.reports = reports;
@@ -1270,6 +1305,7 @@ async function finalize(req, res, job) {
   // are in the PDF; the table is shown only if the PDF could not be made.
   const toCheck = reports.reduce((n, r) => n + (r.check || 0), 0);
   const errorPages = reports.reduce((n, r) => n + (r.errors || 0), 0);
+  const unloaded = reports.reduce((n, r) => n + (r.unloaded || 0), 0);
   // The screen, in the order a user acts on it: capture more (when the run
   // stopped at its limit), the download and catalog, what to do with them,
   // then one line on anything not kept or to check. The detail is in the PDF.
@@ -1290,6 +1326,7 @@ async function finalize(req, res, job) {
   if (heldAreas) notes.push('it stopped clicking on ' + plural(heldAreas, 'screen', 'screens') + ' after 3 failed clicks in a row');
   if (notCaptured.length) notes.push(plural(notCaptured.length, 'page', 'pages') + ' not captured');
   if (errorPages) notes.push(plural(errorPages, 'error page', 'error pages') + ' not kept');
+  if (unloaded) notes.push(plural(unloaded, 'page', 'pages') + ' that did not finish loading not kept');
   if (toCheck) notes.push(plural(toCheck, 'screenshot', 'screenshots') + ' to check');
   if (missing) notes.push(plural(missing, 'description', 'descriptions') + ' not written (the screen name is used)');
   if (notes.length) {
@@ -1327,7 +1364,7 @@ function serveShot(req, res, m) {
   const notFound = () => send(res, 404, { error: 'Image not found. Images are removed once the library is saved, and after 24 hours.' });
   const job = jobs.get(m[1]);
   // Only between "captured" and the library being saved: the description step's window.
-  if (!job || job.mode !== 'documents' || !job.shot_token || job.status !== 'captured') return notFound();
+  if (!job || !job.shot_token || job.status !== 'captured') return notFound();
   const got = Buffer.from(m[2]);
   const want = Buffer.from(job.shot_token);
   if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return notFound();

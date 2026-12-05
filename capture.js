@@ -18,7 +18,8 @@
  *     that load a new page when the service did not start them, and any
  *     request that would write data whatever sent it (writesData below: its
  *     address, a GraphQL mutation, an ASP.NET event, a JSON action). Every
- *     refused request is listed in the run report.
+ *     refused request is listed in the run report, with the reason it was
+ *     refused (1.14.0).
  *   - Pages still make their own background requests, as they do for any
  *     person viewing them. Every one that is not a plain read (GET) is
  *     recorded and listed in the run report.
@@ -32,6 +33,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const png = require('./png-meta');
+const { PNG } = require('pngjs');
 const W = require('./walk');
 const { discoverControls } = require('./discover_controls');
 const { liveSignIn } = require('./signin');
@@ -419,6 +421,46 @@ async function waitForQuiet(page, maxMs = 12000) {
   return !!(s && s.busy > 0);
 }
 
+/**
+ * True when a loading sign is still on screen, checked twice 1.5 seconds
+ * apart (1.14.0). The same signs as waitForQuiet, but a bar only 2 pixels
+ * high counts (Sigma's and many sites' loading bars are 4 pixels high, which
+ * waitForQuiet ignores). Used only to decide whether a page with no text and
+ * no picture is still loading; waitForQuiet, which sets the pace of every
+ * capture, is unchanged.
+ */
+async function loadingShows(page) {
+  const probe = () => {
+    const SEL = '[aria-busy="true"], [role=progressbar], [class*="skeleton" i], [class*="shimmer" i], [class*="spinner" i], [class*="loader" i], [class*="loading" i], [class*="progress" i]';
+    const WORD = /(^|[-_])(skeleton|shimmer|spinner|loader|loading|preloader|progress|progressbar|progress-bar)([-_]|$)/i;
+    const DONE = /(^|[-_])(done|complete|completed|loaded|finished|hidden|hide)([-_]|$)/i;
+    const up = (e) => e.parentElement || (e.parentNode && e.parentNode.host) || null;
+    const faded = (el) => { for (let x = up(el); x; x = up(x)) if (Number(getComputedStyle(x).opacity) <= 0.05) return true; return false; };
+    const sign = (el) => {
+      if (el.matches('[aria-busy="true"]') || (el.matches('[role=progressbar]') && !el.hasAttribute('aria-valuenow'))) return true;
+      const tokens = (el.getAttribute('class') || '').split(/\s+/);
+      return tokens.some((t) => WORD.test(t)) && !tokens.some((t) => DONE.test(t));
+    };
+    const vis = (el) => {
+      const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+      return r.width > 4 && r.height >= 2 && s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) > 0.05 &&
+        r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth && !faded(el);
+    };
+    const all = [];
+    const visit = (p) => { for (const el of p.children) { all.push(el); if (el.shadowRoot) visit(el.shadowRoot); visit(el); } };
+    visit(document);
+    return all.filter((el) => el.matches(SEL) && !/^(INPUT|TEXTAREA|IMG)$/.test(el.tagName) && sign(el) && vis(el)).length;
+  };
+  const count = async () => {
+    let n = 0;
+    for (const f of page.frames()) n += (await f.evaluate(probe).catch(() => 0)) || 0;
+    return n;
+  };
+  if (!(await count())) return false;
+  await page.waitForTimeout(1500);
+  return (await count()) > 0;
+}
+
 /** Replaces email addresses, phone numbers and the user's own words on screen. */
 function maskInPage(words) {
   const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
@@ -543,6 +585,9 @@ function factsInPage(arg) {
   const controls = ctl.filter((el) => !inChrome(el)).map(label).concat(ctl.filter(inChrome).map(label));
   // Text in the page body inside the viewport, to tell a loaded page from an empty one.
   let bodyText = 0;
+  // The text itself while it is short (1.14.0): a page that is little more
+  // than a message ("We've encountered an error!") is checked for an error.
+  let mainText = '';
   const textRoot = top || document.body || document.documentElement;
   // The page's own text first, then each shadow root's.
   for (const r of [textRoot].concat(below(textRoot).filter((e) => e.shadowRoot).map((e) => e.shadowRoot))) {
@@ -551,6 +596,7 @@ function factsInPage(arg) {
       const p = tw.currentNode.parentElement;
       if (!p || inChrome(p) || /^(SCRIPT|STYLE|NOSCRIPT)$/.test(p.tagName) || !vis(p)) continue;
       bodyText += tw.currentNode.nodeValue.replace(/\s+/g, '').length;
+      if (mainText.length < 400) mainText += ' ' + tw.currentNode.nodeValue.replace(/\s+/g, ' ').trim();
       if (bodyText > 200) break;
     }
     if (bodyText > 200) break;
@@ -582,6 +628,14 @@ function factsInPage(arg) {
     active_nav: active && vis(active) ? txt(active).replace(/(\s+\d+)+$/, '').trim() : '',
     active_group: active && vis(active) ? group : '',
     body_text: bodyText,
+    main_text: bodyText <= 200 ? mainText.trim().slice(0, 400) : '',
+    // A picture, chart, map or video at least 200 x 150 outside the site's
+    // menus (1.14.0): a page that shows one is not an empty page.
+    big_visual: all('img, canvas, svg, video, iframe, object, embed').some((el) => {
+      if (inChrome(el)) return false;
+      const r = el.getBoundingClientRect();
+      return r.width >= 200 && r.height >= 150;
+    }),
   };
 }
 
@@ -592,7 +646,7 @@ async function maskPage(page, words) {
 }
 
 async function pageFacts(page, opts) {
-  const merged = { title: '', h1: '', big: '', headings: [], labels: [], controls: [], active_nav: '', active_group: '', body_text: 0 };
+  const merged = { title: '', h1: '', big: '', headings: [], labels: [], controls: [], active_nav: '', active_group: '', body_text: 0, main_text: '', big_visual: false };
   for (const f of page.frames()) {
     const x = await f.evaluate(factsInPage, opts || null).catch(() => null);
     if (!x) continue;
@@ -601,6 +655,8 @@ async function pageFacts(page, opts) {
     merged.big = merged.big || x.big || '';
     if (!merged.active_nav && x.active_nav) { merged.active_nav = x.active_nav; merged.active_group = x.active_group || ''; }
     merged.body_text += x.body_text || 0;
+    merged.main_text = (merged.main_text + ' ' + (x.main_text || '')).trim();
+    merged.big_visual = merged.big_visual || !!x.big_visual;
     for (const k of ['headings', 'labels', 'controls']) merged[k] = [...new Set(merged[k].concat(x[k]))];
   }
   merged.headings = merged.headings.slice(0, 12);
@@ -642,6 +698,95 @@ function pathOnly(u) {
   try { return new URL(u).pathname; } catch (_) { return ''; }
 }
 
+// ── The same picture (1.14.0) ──────────────────────────────────────────────
+// A walk screenshot is not kept when an earlier one of the same page address
+// is the same picture: fewer than 0.05% of the pixels of a quarter-size grey
+// copy differ by more than 24 grey levels. Calibrated on the Sigma run of
+// 1 Dec 2026 (100 screenshots, 4,950 pairs): the five pairs that were the
+// same picture differed on at most 0.02% of these pixels; the closest two
+// different screens on 0.21%, and a small menu open or closed on 0.29%.
+const SAME_SHARE = 0.0005;
+const SAME_LEVEL = 24;
+
+/** A quarter-size grey copy of a PNG screenshot: { w, h, px }, or null. */
+function greyQuarter(buf) {
+  try {
+    const img = PNG.sync.read(buf);
+    const w = Math.floor(img.width / 4), h = Math.floor(img.height / 4);
+    const px = new Uint8Array(w * h);
+    const d = img.data;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let sum = 0;
+        for (let dy = 0; dy < 4; dy++) {
+          for (let dx = 0; dx < 4; dx++) {
+            const i = ((y * 4 + dy) * img.width + (x * 4 + dx)) * 4;
+            sum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          }
+        }
+        px[y * w + x] = Math.round(sum / 16);
+      }
+    }
+    return { w, h, px };
+  } catch (_) { return null; }
+}
+
+/** True when two grey copies are the same picture (see SAME_SHARE). */
+function samePicture(a, b) {
+  if (!a || !b || a.w !== b.w || a.h !== b.h) return false;
+  const limit = a.px.length * SAME_SHARE;
+  let n = 0;
+  for (let i = 0; i < a.px.length; i++) {
+    if (Math.abs(a.px[i] - b.px[i]) > SAME_LEVEL && ++n >= limit) return false;
+  }
+  return true;
+}
+
+// ── The browser (1.14.0) ───────────────────────────────────────────────────
+// Sites behind a bot check (Cloudflare's on Make's sign-in page, 1 Dec 2026)
+// refused the browser as 1.13.0 started it: Playwright's headless build, with
+// the flag that tells pages the browser is automated. From 1.14.0 the browser
+// is the full Chromium, and the automated flag is off. With CAPTURE_HEADED=1
+// it runs with a window on a virtual screen (Xvfb), closer still to a person's
+// browser; if the virtual screen cannot start, it runs without a window. If
+// the full Chromium cannot start, Playwright's headless build is used, with
+// the flag still off.
+let virtualScreen = null;
+function startVirtualScreen() {
+  if (process.env.DISPLAY) return Promise.resolve(true);
+  if (virtualScreen) return virtualScreen;
+  virtualScreen = new Promise((resolve) => {
+    try {
+      const n = 90 + Math.floor(Math.random() * 9);
+      const x = require('node:child_process').spawn('Xvfb', [':' + n, '-screen', '0', '1920x1080x24', '-nolisten', 'tcp'], { stdio: 'ignore', detached: false });
+      let done = false;
+      const finish = (ok) => { if (!done) { done = true; if (ok) process.env.DISPLAY = ':' + n; resolve(ok); } };
+      x.on('error', () => finish(false));
+      x.on('exit', () => finish(false));
+      const sock = '/tmp/.X11-unix/X' + n;
+      const t0 = Date.now();
+      const look = () => { if (fs.existsSync(sock)) finish(true); else if (Date.now() - t0 > 5000) finish(false); else setTimeout(look, 100); };
+      look();
+    } catch (_) { resolve(false); }
+  });
+  return virtualScreen;
+}
+
+async function launchBrowser() {
+  const headed = process.env.CAPTURE_HEADED === '1' ? await startVirtualScreen() : false;
+  const base = {
+    headless: !headed,
+    ignoreDefaultArgs: ['--enable-automation'],
+    args: ['--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled'],
+  };
+  try {
+    return await chromium.launch({ ...base, channel: 'chromium' });
+  } catch (e) {
+    console.error('[browser] the full Chromium did not start, so the headless build is used: ' + String(e.message || e).split('\n')[0]);
+    return chromium.launch(base);
+  }
+}
+
 // ── Requests that would write data ─────────────────────────────────────────
 // Below the "all" level these are refused whatever sent them, a control the
 // walk judged safe or the page's own script (Cornerstone's Unfollow and Like
@@ -655,31 +800,56 @@ const WRITE = /\b(delete|remove|unfollow|follow|unlike|like|favou?rite|unfavou?r
 // Words that look like writes but read: "auto complete" (search suggestions).
 const READ_PHRASE = /\bauto\s+complete\b/gi;
 
-/** The reason a request would write data, or ''. */
+/**
+ * Why a request would write data, in a few words for the run report, or ''.
+ * 1.14.0: the reason says which rule and which word, and for GraphQL the
+ * operation names (names only: never the body or its values), so a page
+ * that stopped loading can be traced to the request that was refused.
+ */
 function writesData(r) {
   const m = r.method();
   if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return '';
-  if (m === 'DELETE' || m === 'PUT' || m === 'PATCH') return m;
+  if (m === 'DELETE' || m === 'PUT' || m === 'PATCH') return 'a ' + m + ' request';
   let u;
   try { u = new URL(r.url()); } catch (_) { return ''; }
   const words = (t) => splitWords(t).replace(READ_PHRASE, ' ');
+  // The write word found, lower case, or ''.
+  const hit = (t) => { const x = WRITE.exec(words(t)); return x ? x[1].toLowerCase().replace(/\s+/g, ' ') : ''; };
   let p = u.pathname;
   try { p = decodeURIComponent(p); } catch (_) {}
-  if (WRITE.test(words(p))) return 'address';
+  let h = hit(p);
+  if (h) return 'its address has the word "' + h + '"';
   const q = [...u.searchParams].map(([k, v]) => /^(action|op|operation|method|cmd|command|do|mode)$/i.test(k) ? v : '').join(' ');
-  if (WRITE.test(words(q))) return 'address';
+  h = hit(q);
+  if (h) return 'its address has the word "' + h + '"';
   const body = (r.postData() || '').slice(0, 20000);
   if (!body) return '';
   // GraphQL: a mutation is a write, a query is a read.
   if (/graphql/i.test(p) || /"query"\s*:/.test(body)) {
     let ops = [];
     try { const j = JSON.parse(body); ops = Array.isArray(j) ? j : [j]; } catch (_) {}
+    // An operation's name: its operationName, else the name after query or mutation.
+    const nameOf = (o) => {
+      const n = (o && typeof o.operationName === 'string' && o.operationName) ||
+        (o && typeof o.query === 'string' && (/^\s*(?:#[^\n]*\n\s*)*(?:query|mutation|subscription)\s+([A-Za-z_]\w*)/.exec(o.query) || [])[1]) || '';
+      return String(n).replace(/[^A-Za-z0-9_]/g, '').slice(0, 60);
+    };
+    const others = (o) => {
+      const rest = ops.filter((x) => x !== o);
+      if (!rest.length) return '';
+      const names = rest.map(nameOf).filter(Boolean).slice(0, 4);
+      return ', sent together with ' + rest.length + ' other operation' + (rest.length === 1 ? '' : 's') + (names.length ? ' (' + names.join(', ') + ')' : '');
+    };
     for (const o of ops) {
-      if (o && typeof o.query === 'string' && /^\s*(#[^\n]*\n\s*)*mutation\b/.test(o.query)) return 'mutation';
-      if (o && typeof o.query === 'string' && /\bmutation\s+[A-Za-z_]/.test(o.query) && !/\bquery\s+[A-Za-z_{(]/.test(o.query)) return 'mutation';
-      if (o && !o.query && o.operationName && WRITE.test(words(o.operationName))) return 'mutation';
+      const n = nameOf(o);
+      if (o && typeof o.query === 'string' && /^\s*(#[^\n]*\n\s*)*mutation\b/.test(o.query)) return 'GraphQL mutation' + (n ? ' ' + n : '') + others(o);
+      if (o && typeof o.query === 'string' && /\bmutation\s+[A-Za-z_]/.test(o.query) && !/\bquery\s+[A-Za-z_{(]/.test(o.query)) return 'GraphQL mutation' + (n ? ' ' + n : '') + others(o);
+      if (o && !o.query && o.operationName) {
+        h = hit(o.operationName);
+        if (h) return 'GraphQL operation ' + n + ' sent without its query text; its name has the word "' + h + '"' + others(o);
+      }
     }
-    if (!ops.length && /\bmutation\b/.test(body)) return 'mutation';
+    if (!ops.length && /\bmutation\b/.test(body)) return 'a GraphQL request that could not be read and has the word "mutation"';
     return '';
   }
   // ASP.NET: the control that posted back is named in __EVENTTARGET.
@@ -688,7 +858,8 @@ function writesData(r) {
     try { f = new URLSearchParams(body); } catch (_) { f = null; }
     const ev = f ? (f.get('__EVENTTARGET') || '') + ' ' + (f.get('__EVENTARGUMENT') || '') : '';
     const btn = f ? [...f.keys()].filter((k) => /(btn|button|lnk|link|cmd)/i.test(k)).join(' ') : '';
-    if (WRITE.test(words(ev)) || WRITE.test(words(btn))) return 'event';
+    h = hit(ev) || hit(btn);
+    if (h) return 'an ASP.NET event with the word "' + h + '"';
     return '';
   }
   // JSON with an action field: { "action": "follow" }.
@@ -698,7 +869,8 @@ function writesData(r) {
     const one = Array.isArray(j) ? j[0] : j;
     if (one && typeof one === 'object') {
       const act = ['action', 'op', 'operation', 'method', 'command', 'type'].map((k) => (typeof one[k] === 'string' ? one[k] : '')).join(' ');
-      if (WRITE.test(words(act))) return 'action';
+      h = hit(act);
+      if (h) return 'a JSON action with the word "' + h + '"';
     }
   }
   return '';
@@ -759,7 +931,7 @@ async function runCapture(job, creds, outDir) {
   // probe: true while the buttons level clicks a data-changing button to see
   // its "Are you sure?" box; every request but a plain read is then refused,
   // and so is loading another page.
-  const state = { guard: false, acting: false, acceptDialogs: false, probe: false };
+  const state = { guard: false, acting: false, acceptDialogs: false, probe: false, visitRefused: [] };
   let page = null;
   let debugN = 0;
   // Each screenshot's chosen tabs ("folder/file" -> "Connectors+Traces").
@@ -794,7 +966,7 @@ async function runCapture(job, creds, outDir) {
     try { await acting(() => signIn(page, creds.username, creds.password)); } finally { state.guard = was; }
   };
 
-  const browser = await chromium.launch({ args: ['--disable-dev-shm-usage'] });
+  const browser = await launchBrowser();
   try {
     const ua = (await browser.newPage().then(async (p) => { const v = await p.evaluate(() => navigator.userAgent); await p.close(); return v; }))
       .replace('HeadlessChrome', 'Chrome');
@@ -825,7 +997,14 @@ async function runCapture(job, creds, outDir) {
     // page or clicks a safe menu step. Every other request that is not a plain
     // read is let through, recorded, and listed in the run report.
     const seen = new Set();
-    const refusedSeen = new Set((job.blocked || []).map((x) => x.split(' (')[0]));
+    // Each address with each reason once (1.14.0: the reason is recorded).
+    const refusedSeen = new Set(job.blocked || []);
+    const refuse = (m, u, why) => {
+      const entry = m + ' ' + pathOnly(u) + ' — ' + why;
+      // What this visit had refused: named when its page does not load.
+      if (state.visitRefused && !state.visitRefused.includes(entry) && state.visitRefused.length < 10) state.visitRefused.push(entry);
+      if (!refusedSeen.has(entry) && job.blocked.length < 200) { refusedSeen.add(entry); job.blocked.push(entry); }
+    };
     await context.route('**/*', (route) => {
       const r = route.request();
       const m = r.method();
@@ -838,8 +1017,7 @@ async function runCapture(job, creds, outDir) {
       }
       if (state.probe && (r.isNavigationRequest() || (m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS'))) {
         job.blocked_requests++;
-        const k = m + ' ' + pathOnly(r.url());
-        if (!refusedSeen.has(k) && job.blocked.length < 200) { refusedSeen.add(k); job.blocked.push(k); }
+        refuse(m, r.url(), 'sent while a button that changes data was being checked');
         return route.abort('blockedbyclient');
       }
       const write = state.guard && level !== 'all' ? writesData(r) : '';
@@ -848,8 +1026,7 @@ async function runCapture(job, creds, outDir) {
       // addresses off the public internet.
       if (state.guard && level !== 'all' && (write || postNav)) {
         job.blocked_requests++;
-        const k = m + ' ' + pathOnly(r.url());
-        if (!refusedSeen.has(k) && job.blocked.length < 200) { refusedSeen.add(k); job.blocked.push(k); }
+        refuse(m, r.url(), write || 'a form post that loads a new page, sent by the page itself');
         return route.abort('blockedbyclient');
       }
       // A form post the service's own menu click started is not the page's doing.
@@ -983,7 +1160,47 @@ async function runCapture(job, creds, outDir) {
     };
 
     /** Saves a screenshot of the page as it is now and records the screen. */
-    const shoot = async ({ moduleName, screenName, target, facts, warning, reached, tabs }) => {
+    // Each kept screenshot's grey copy, by page address (1.14.0): a walk
+    // screenshot that is the same picture as one of these is not kept. An
+    // earlier run's screenshots (Continue, copied into this run's folder) are
+    // read the first time they are needed.
+    const keptGrey = new Map();
+    for (const r of ((job.prior && job.prior.rows) || [])) {
+      if (!r.source_path) continue;
+      if (!keptGrey.has(r.source_path)) keptGrey.set(r.source_path, []);
+      keptGrey.get(r.source_path).push({ file: path.join(outDir, r.folder, r.filename) });
+    }
+    const greyOf = (k) => {
+      if (k.grey === undefined) { try { k.grey = greyQuarter(fs.readFileSync(k.file)); } catch (_) { k.grey = null; } }
+      return k.grey;
+    };
+
+    // A page that looks empty (under 40 characters of its own text and no
+    // large picture) is given 4 seconds, then up to 15 more, read each
+    // second (1.14.0; 1.13.0 waited 4 seconds once). after runs once the
+    // first 4 seconds are up.
+    const waitForText = async (read, after) => {
+      await page.waitForTimeout(4000);
+      await settle(page);
+      if (after) await after();
+      let f = await read();
+      const until = Date.now() + 15000;
+      while (f.body_text < 40 && !f.big_visual && Date.now() < until) {
+        await page.waitForTimeout(1000);
+        f = await read();
+      }
+      return f;
+    };
+    // The requests refused while this page was open, for a page that did not load.
+    const refusedNote = () => (state.visitRefused.length
+      ? ' The browser had refused requests the page may have needed: ' + state.visitRefused.slice(0, 3).join('; ') + '.' : '');
+
+    /**
+     * Takes and saves the screenshot. With dedupe (the walk), a screenshot
+     * that is the same picture as one already kept of the same page address
+     * is not saved, and false is returned (1.14.0).
+     */
+    const shoot = async ({ moduleName, screenName, target, facts, warning, reached, tabs, dedupe }) => {
       const folder = slug(moduleName) || 'general';
       const base = [slug(job.product, 30) || 'product', folder, slug(screenName) || 'page'].join('_');
       let filename = base + '.png';
@@ -994,6 +1211,12 @@ async function runCapture(job, creds, outDir) {
       if (dim.width !== size.width || dim.height !== size.height) {
         throw new CaptureError('The screenshot came out at ' + dim.width + 'x' + dim.height + ' instead of ' + size.width + 'x' + size.height + '.');
       }
+      const where = pathOnly(page.url());
+      const grey = greyQuarter(buf);
+      if (dedupe && grey) {
+        for (const k of keptGrey.get(where) || []) if (samePicture(grey, greyOf(k))) return false;
+      }
+      if (grey) { if (!keptGrey.has(where)) keptGrey.set(where, []); keptGrey.get(where).push({ grey }); }
       used.add(folder + '/' + filename);
       fs.mkdirSync(path.join(outDir, folder), { recursive: true });
       fs.writeFileSync(path.join(outDir, folder, filename), buf);
@@ -1011,11 +1234,13 @@ async function runCapture(job, creds, outDir) {
       });
       // Its chosen tabs, for telling apart screens that share a name (1.9.0).
       if (tabs) screenTabs.set(folder + '/' + filename, tabs);
+      return true;
     };
 
     job.stage = 'capturing';
     for (const t of job.targets) {
       job.progress.current = t.raw;
+      state.visitRefused = [];
       try {
         popup = false;
         if (t.url) {
@@ -1038,21 +1263,26 @@ async function runCapture(job, creds, outDir) {
         const stillLoading = await waitForQuiet(page);
         await cleanPage(page, size, keepOpen);
         let facts = await pageFacts(page);
-        if (facts.body_text < 40) {
-          // Looks empty: give a slow page more time once before capturing.
-          await page.waitForTimeout(4000);
-          await settle(page);
-          await cleanPage(page, size, keepOpen);
+        if (facts.body_text < 40 && !facts.big_visual) {
+          // Looks empty: give a slow page time (1.14.0: up to 19 seconds).
+          await waitForText(() => pageFacts(page), () => cleanPage(page, size, keepOpen));
         }
         facts = await pageFacts(page);
         // A listed page that shows the site's error message is not kept: it
-        // goes in Not captured, and the walk opens nothing on it.
-        if (W.ERROR_PAGE.test([facts.h1, facts.title, ...(facts.headings || []).slice(0, 3)].join(' | '))) {
+        // goes in Not captured, and the walk opens nothing on it. From 1.14.0
+        // also a page that is little more than the message, wherever it sits.
+        if (W.ERROR_PAGE.test([facts.h1, facts.title, ...(facts.headings || []).slice(0, 3)].join(' | ')) ||
+          (facts.body_text <= 120 && W.ERROR_PAGE.test(facts.main_text))) {
           throw new CaptureError('The page showed the site\'s error message, so it was not kept.');
+        }
+        // Still loading after the wait (no text, no large picture, a loading
+        // sign showing): not kept (1.14.0). A page that is only sparse is kept.
+        if (facts.body_text < 40 && !facts.big_visual && (await loadingShows(page))) {
+          throw new CaptureError('The page did not finish loading, so it was not kept.' + refusedNote());
         }
         job.masked += await maskPage(page, words);
         facts = await pageFacts(page);
-        const warning = facts.body_text < 40 ? 'The page looked empty when it was captured. Check this image.'
+        const warning = facts.body_text < 40 ? (facts.big_visual ? 'The page had little text besides a picture or chart when it was captured. Check this image.' : 'The page looked empty when it was captured. Check this image.')
           : stillLoading ? 'The page was still loading after 12 seconds when it was captured. Check this image.' : '';
 
         // Names come from what the user typed where possible: a menu path
@@ -1101,6 +1331,7 @@ async function runCapture(job, creds, outDir) {
       job.walk = {
         level, mode: followLinks ? 'walk' : 'list', stopped: '', tried: 0, nochange: 0, gone: 0, failed: 0, left: 0,
         unnamed: 0, downloads: 0, same: 0, browse: 0, repeats: {}, errors: {}, never: {}, change: {}, confirmed: {}, window: {}, site: {}, pressed: {},
+        unloaded: {}, unloaded_refused: [],
         scope: scope ? scope.path : '', outside: 0, held: {}, recent_failed: 0,
       };
       await walkFrom(seeds, followLinks);
@@ -1162,6 +1393,8 @@ async function runCapture(job, creds, outDir) {
       // What is on each captured screen (its content summary): the same content
       // under another address (Home and Welcome) is not captured twice.
       const seenSig = new Set(R.seenSig || []);
+      // What a click opened, judged on its own (1.14.0): see visit.
+      const seenOpened = new Set(R.seenOpened || []);
       const seenPat = new Set(R.seenPat || []);
       const keys = new Set(R.keys || []);
       const downloads = new Set(R.downloads || []);
@@ -1181,18 +1414,75 @@ async function runCapture(job, creds, outDir) {
       const hash = (s) => crypto.createHash('sha1').update(s).digest('hex').slice(0, 16);
 
       const stateOf = async () => {
-        const out = { dialog: '', tabs: '', h1: '', sig: '' };
+        const out = { dialog: '', tabs: '', h1: '', sig: '', bits: [], dtext: '' };
         const sigs = [];
+        const bits = new Set();
         for (const f of page.frames()) {
           const x = await f.evaluate(W.stateInPage).catch(() => null);
           if (!x) continue;
           out.dialog = out.dialog || x.dialog;
           out.tabs = [out.tabs, x.tabs].filter(Boolean).join('+');
           out.h1 = out.h1 || x.h1;
+          out.dtext = out.dtext || x.dtext || '';
+          for (const b of x.bits || []) bits.add(b);
           sigs.push(x.sig);
         }
         out.sig = hash(sigs.join('#'));
+        out.bits = [...bits];
         return out;
+      };
+
+      // Before the last click, every element on screen is noted (in the
+      // page's own memory, nothing is changed on it). After the click, what is
+      // on screen and was not noted is what the click opened (1.14.0): its
+      // headings and controls, and its pieces of text, numbers and times in
+      // words aside. An element the page redrew counts as new, so a redraw
+      // can only make two things look different, never the same.
+      const noteShown = async () => {
+        for (const f of page.frames()) {
+          await f.evaluate(() => {
+            const seen = new WeakSet();
+            const on = (el) => { const st = getComputedStyle(el); return el.getClientRects().length > 0 && st.visibility !== 'hidden' && st.display !== 'none'; };
+            const walk = (p) => { for (const el of p.children) { if (on(el)) seen.add(el); if (el.shadowRoot) walk(el.shadowRoot); walk(el); } };
+            if (document.body) walk(document.body);
+            window.__aagejaShown = seen;
+          }).catch(() => {});
+        }
+      };
+      const newlyShown = async () => {
+        const bits = new Set();
+        const texts = new Set();
+        for (const f of page.frames()) {
+          const x = await f.evaluate(() => {
+            const seen = window.__aagejaShown;
+            if (!seen) return null;
+            const on = (el) => { const st = getComputedStyle(el); return el.getClientRects().length > 0 && st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity) > 0.05; };
+            const SEL = 'h1, h2, h3, h4, [role=heading], label, legend, th, button, a, [role=tab], [role=menuitem], [role=option], input, select, textarea, summary';
+            const name = (el) => (el.getAttribute('aria-label') || el.innerText || el.textContent || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+            const out = { bits: [], texts: [] };
+            const roots = [document.body || document.documentElement];
+            const walk = (p) => { for (const el of p.children) { if (el.shadowRoot) { roots.push(el.shadowRoot); walk(el.shadowRoot); } walk(el); } };
+            walk(roots[0]);
+            for (const r of roots) {
+              for (const el of r.querySelectorAll(SEL)) {
+                if (!seen.has(el) && on(el) && out.bits.length < 500) out.bits.push(el.tagName + ':' + name(el));
+              }
+              const tw = document.createTreeWalker(r, NodeFilter.SHOW_TEXT);
+              while (tw.nextNode() && out.texts.length < 2000) {
+                const el = tw.currentNode.parentElement;
+                const t = tw.currentNode.nodeValue.replace(/\s+/g, ' ').trim();
+                if (!t || !el || /^(SCRIPT|STYLE|NOSCRIPT)$/.test(el.tagName) || seen.has(el) || !on(el)) continue;
+                out.texts.push(t.slice(0, 200));
+              }
+            }
+            return out;
+          }).catch(() => null);
+          if (!x) continue;
+          const n = (t) => String(t).toLowerCase().replace(/\d+/g, '#').replace(W.TIME_WORDS, 'when');
+          for (const b of x.bits) bits.add(n(b));
+          for (const t of x.texts) texts.add(n(t));
+        }
+        return { bits: [...bits].filter((b) => b.length > 2).sort(), texts: [...texts].sort() };
       };
 
       // Which document the page shows: a new one after every page load.
@@ -1210,9 +1500,15 @@ async function runCapture(job, creds, outDir) {
         return null;
       };
 
-      /** Opens the state's start page, then repeats its clicks in order. */
+      /**
+       * Opens the state's start page, then repeats its clicks in order.
+       * Returns what was on the page just before the last click (its
+       * headings and controls), or null, and notes what was on screen then
+       * (noteShown) (1.14.0).
+       */
       const reach = async (st) => {
         popup = false;
+        let before = null;
         const go = () => acting(async () => {
           await page.goto(st.base, { waitUntil: 'domcontentloaded', timeout: 45000 });
           await settle(page);
@@ -1229,7 +1525,7 @@ async function runCapture(job, creds, outDir) {
         }
         if (!allowedHosts.has(new URL(page.url()).host)) throw new Skip('site', st.trail[st.trail.length - 1]);
         if (!st.home && !inScope(page.url())) throw new Skip('outside', page.url());
-        if (!st.actions.length) return;
+        if (!st.actions.length) return null;
         await acting(async () => {
           await cleanPage(page, size, false);
           for (let i = 0; i < st.actions.length; i++) {
@@ -1246,6 +1542,7 @@ async function runCapture(job, creds, outDir) {
               const cls = W.classify(found.c);
               const probing = st.probe && i === st.actions.length - 1 && cls === 'commit';
               if (cls === 'never' || (!W.ALLOWED[level].has(cls) && !probing)) throw new Skip('changed', a.label);
+              if (i === st.actions.length - 1 && !probing) { before = { bits: (await stateOf()).bits }; await noteShown(); }
               await found.loc.scrollIntoViewIfNeeded({ timeout: 3000 }).catch(() => {});
               await found.loc.hover({ timeout: 2000 }).catch(() => {});
               // A probe stays on until the visit ends: nothing the button
@@ -1267,6 +1564,7 @@ async function runCapture(job, creds, outDir) {
             }
           }
         });
+        return before;
       };
 
       /**
@@ -1289,14 +1587,16 @@ async function runCapture(job, creds, outDir) {
         const facts = await pageFacts(page, { dialog: true });
         const parentScreen = st.parent ? st.parent.screen : 'Home';
         const d = masker(s.dialog);
-        await shoot({
+        const kept = await shoot({
+          dedupe: true,
           moduleName: st.parent ? st.parent.module : 'Home',
           screenName: d && d !== 'dialog' ? d : childName(st.parent ? st.parent.module : 'Home', parentScreen, masker(last.label) + ' confirmation'),
           facts, warning: '', tabs: s.tabs, target: masker(st.trail.join(' > ')),
           reached: masker(st.trail.join(' > ')) + ' (the box was then canceled)',
         });
         tally(w.confirmed, last.label);
-        progress();
+        if (kept) progress();
+        else w.same++;
         // Cancel, never confirm.
         const found = (await page.mainFrame().evaluate(discoverControls, { dialogOnly: true }).catch(() => null)) || { controls: [] };
         const cancel = found.controls.find((c) => /^(cancel|no|close|dismiss|keep|go back|×|✕|✖|x)$/i.test(c.label || ''));
@@ -1306,7 +1606,8 @@ async function runCapture(job, creds, outDir) {
       };
 
       const visit = async (st) => {
-        await reach(st);
+        state.visitRefused = [];
+        const before = await reach(st);
         if (st.probe) return probeResult(st);
         const last = st.actions[st.actions.length - 1];
         if (st.commit && last) tally(w.pressed, last.label);
@@ -1342,9 +1643,37 @@ async function runCapture(job, creds, outDir) {
           tally(w.errors, st.trail.join(' > ') || 'Home');
           return;
         }
+        // What a click opened, judged on its own (1.14.0). The same menu,
+        // list or panel opened on another page, or the same dialog, was kept
+        // once per run in 1.13.0 only on its own page: the page behind it
+        // made it look new. Now it is kept once. Same means exactly the same:
+        // for a dialog, its name, controls and words; for something opened on
+        // top of a page, the headings, controls and pieces of text on screen
+        // that were not on screen before the click, with nothing on the page
+        // taken away. Numbers and times in
+        // words aside. Anything else (a tab, a page whose content changed) is
+        // judged as before.
+        let opened = '';
+        if (st.capture !== false) {
+          if (s.dialog) opened = 'dlg|' + W.norm(s.dialog) + '|' + s.sig + '|' + s.dtext;
+          else if (st.parent && last && raw === st.parent.raw && before) {
+            const now = new Set(s.bits);
+            const removed = before.bits.some((b) => !now.has(b));
+            if (!removed) {
+              const fresh = await newlyShown();
+              if (fresh.bits.length >= 2) opened = 'add|' + fresh.bits.join('|') + '#' + fresh.texts.join('|');
+            }
+          }
+          if (opened) {
+            opened = hash(opened);
+            if (seenOpened.has(opened)) { w.same++; return; }
+          }
+        }
+
         // The same content as a screen already captured (Home and Welcome):
         // not kept again. Same means the same title, headings, labels and
-        // controls, and the same text on screen, numbers aside.
+        // controls, and the same text on screen, numbers aside (and, from
+        // 1.14.0, times in words).
         let same = s.sig;
         if (st.capture !== false) {
           const texts = [await page.title().catch(() => '')];
@@ -1378,7 +1707,7 @@ async function runCapture(job, creds, outDir) {
               return t.replace(/\d+/g, '#').replace(/\s+/g, ' ').trim().slice(0, 20000);
             }).catch(() => ''));
           }
-          same = hash(s.sig + '#' + texts.join('#'));
+          same = hash(s.sig + '#' + texts.map((x) => String(x).replace(W.TIME_WORDS, 'when')).join('#'));
           if (seenSig.has(same)) { w.same++; return; }
         }
 
@@ -1397,11 +1726,29 @@ async function runCapture(job, creds, outDir) {
         if (st.capture !== false && job.screens.length < MAX_SCREENS) {
           if (s.dialog) await page.mouse.move(size.width - 2, size.height - 2).catch(() => {});
           let facts = await pageFacts(page, { dialog: !!s.dialog });
-          if (facts.body_text < 40 && !s.dialog) { await page.waitForTimeout(4000); await settle(page); }
+          if (facts.body_text < 40 && !facts.big_visual && !s.dialog) facts = await waitForText(() => pageFacts(page, { dialog: false }));
+          if (!s.dialog) {
+            // A page that is little more than the site's error message, the
+            // message anywhere on it, not only in a heading (1.14.0).
+            if (facts.body_text <= 120 && W.ERROR_PAGE.test(facts.main_text)) {
+              tally(w.errors, st.trail.join(' > ') || 'Home');
+              return;
+            }
+            // Still loading after the wait: no text of its own, no large
+            // picture, and a loading sign still showing. Not kept, and nothing
+            // on it is opened; the report names it, and any request refused
+            // while it was open (1.14.0). A page that is only sparse (no
+            // loading sign) is kept, with a warning, as in 1.13.0.
+            if (facts.body_text < 40 && !facts.big_visual && (await loadingShows(page))) {
+              tally(w.unloaded, st.trail.join(' > ') || 'Home');
+              for (const x of state.visitRefused) if (!w.unloaded_refused.includes(x) && w.unloaded_refused.length < 10) w.unloaded_refused.push(x);
+              return;
+            }
+          }
           job.masked += await maskPage(page, words);
           facts = await pageFacts(page, { dialog: !!s.dialog });
           // A dialog is small by nature: only a page is checked for looking empty.
-          const warning = facts.body_text < 40 && !s.dialog ? 'The page looked empty when it was captured. Check this image.'
+          const warning = facts.body_text < 40 && !s.dialog ? (facts.big_visual ? 'The page had little text besides a picture or chart when it was captured. Check this image.' : 'The page looked empty when it was captured. Check this image.')
             : stillLoading ? 'The page was still loading after 12 seconds when it was captured. Check this image.' : '';
           const urlPath = new URL(page.url()).pathname.split('/').filter(Boolean);
           const parentScreen = st.parent ? st.parent.screen : 'Home';
@@ -1430,12 +1777,16 @@ async function runCapture(job, creds, outDir) {
             screenName = d && d !== 'dialog' ? d : childName(moduleName, parentScreen, masker(last ? last.label : ''));
           } else screenName = childName(moduleName, parentScreen, masker(last ? last.label : ''));
           seenSig.add(same);
-          await shoot({
-            moduleName, screenName, facts, warning, tabs: s.tabs,
+          if (opened) seenOpened.add(opened);
+          // The same picture as a screenshot already kept of this page
+          // address: not kept, but what is on it is still opened (1.14.0).
+          const kept = await shoot({
+            moduleName, screenName, facts, warning, tabs: s.tabs, dedupe: true,
             target: masker(st.trail.join(' > ') || 'Home'),
             reached: masker(st.trail.join(' > ') || 'the page after sign-in'),
           });
-          progress();
+          if (kept) progress();
+          else w.same++;
         }
         const node = { raw, fp, sig: s.sig, pattern: pat.pattern, module: moduleName, screen: screenName };
 
@@ -1625,7 +1976,7 @@ async function runCapture(job, creds, outDir) {
       w.outside = outside.size;
       // What a later run needs to carry on from here, kept with the job for its 24 hours.
       job.walkState = pending() ? {
-        level, follow: followLinks, opened: Object.fromEntries(triedBy), q1, q2, seenFp: [...seenFp], seenPat: [...seenPat], seenSig: [...seenSig], keys: [...keys], downloads: [...downloads],
+        level, follow: followLinks, opened: Object.fromEntries(triedBy), q1, q2, seenFp: [...seenFp], seenPat: [...seenPat], seenSig: [...seenSig], seenOpened: [...seenOpened], keys: [...keys], downloads: [...downloads],
         used: [...used], hosts: [...allowedHosts], scope,
       } : null;
       progress();

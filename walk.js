@@ -73,7 +73,7 @@ const MORE_WORD = /(\bmore\b|\bactions\b|\boptions\b|⋯|⋮|…|▾|▼)/i;
 // kept, and nothing on it is opened. Tested on its headings and title.
 // From 1.9.0 also "You don't have access", "Access not available" and
 // "Permission denied".
-const ERROR_PAGE = /(\ban?\s+(unexpected\s+)?error\s+(has\s+)?occurred|\berror\s+occurred\s+while\s+processing|\bsomething\s+went\s+wrong|\bpage\s+(was\s+)?not\s+found|\b404\b|\binternal\s+server\s+error|\baccess\s+denied|\bnot\s+authori[sz]ed\b|\byou\s+(do\s+not|don['’]?t)\s+have\s+(the\s+)?(permission|access)|\baccess\s+not\s+available\b|\bpermission\s+denied\b|\bforbidden\b|\bsession\s+(has\s+)?(expired|timed\s+out))/i;
+const ERROR_PAGE = /(\ban?\s+(unexpected\s+)?error\s+(has\s+)?occurred|\berror\s+occurred\s+while\s+processing|\bsomething\s+went\s+wrong|\bpage\s+(was\s+)?not\s+found|\b404\b|\binternal\s+server\s+error|\baccess\s+denied|\bnot\s+authori[sz]ed\b|\byou\s+(do\s+not|don['’]?t)\s+have\s+(the\s+)?(permission|access)|\baccess\s+not\s+available\b|\bpermission\s+denied\b|\bforbidden\b|\bsession\s+(has\s+)?(expired|timed\s+out)|\bencountered\s+an?\s+(unexpected\s+)?error\b)/i;
 
 // In a link's address, the query settings ("?Reset=true" on Cornerstone's
 // transcript link resets its filters) are only checked for these words; the
@@ -249,10 +249,22 @@ function stateInPage() {
     if ((c.innerText || c.textContent || '').length > 300 || qsa('h1, h2, main, table, form', c).length) continue;
     crumb.add(c); for (const e of below(c)) crumb.add(e);
   }
+  // A time written in words ("45 minutes ago", "an hour ago", "just now")
+  // differs from one visit to the next on the same screen: all read the same
+  // (1.14.0). The same words as TIME_WORDS below; a page function cannot use it.
+  const TIME = /(\bjust now\b|\b(a|an|one)\s+(second|sec|minute|min|hour|hr|day|week|month|year)s?\s+ago\b|#\s?(second|sec|minute|min|hour|hr|day|week|month|year)s?\s+ago\b|#\s?(s|m|h|d|w|y|mo)\s+ago\b|\byesterday\b|\btoday\b)/g;
   const bits = qsa('h1, h2, h3, h4, [role=heading], label, legend, th, button, a, [role=tab], [role=menuitem], [role=option], input, select, textarea, summary, details[open] > *', top)
-    .filter((e) => vis(e) && !crumb.has(e)).map((e) => (e.tagName + ':' + txt(e)).toLowerCase().replace(/\d+/g, '#')).filter((s) => s.length > 2);
-  const sig = [...new Set(bits)].sort().join('|');
-  return { dialog, tabs, h1, sig };
+    .filter((e) => vis(e) && !crumb.has(e)).map((e) => (e.tagName + ':' + txt(e)).toLowerCase().replace(/\d+/g, '#').replace(TIME, 'when')).filter((s) => s.length > 2);
+  const list = [...new Set(bits)].sort();
+  const sig = list.join('|');
+  // An open dialog's own words, numbers and times aside (1.14.0): two dialogs
+  // are the same screen only when their names, controls and words all are.
+  const dtext = top ? String(top.innerText || '').toLowerCase().replace(/\d+/g, '#').replace(TIME, 'when').replace(/\s+/g, ' ').trim().slice(0, 5000) : '';
+  return { dialog, tabs, h1, sig, bits: list, dtext };
 }
 
-module.exports = { NEVER, LINK_DANGER, LINK_STRONG, COMMIT, TOGGLE, TOGGLE_LINK, OPENER, SKIP, BROWSE, ERROR_PAGE, classify, linkWords, ALLOWED, urlPattern, addressWords, norm, stateInPage, FILE_EXT };
+// Times written in words, for text read in Node (1.14.0): the same words as
+// TIME in stateInPage. Run after numbers are replaced with #.
+const TIME_WORDS = /(\bjust now\b|\b(a|an|one)\s+(second|sec|minute|min|hour|hr|day|week|month|year)s?\s+ago\b|#\s?(second|sec|minute|min|hour|hr|day|week|month|year)s?\s+ago\b|#\s?(s|m|h|d|w|y|mo)\s+ago\b|\byesterday\b|\btoday\b)/gi;
+
+module.exports = { NEVER, LINK_DANGER, LINK_STRONG, COMMIT, TOGGLE, TOGGLE_LINK, OPENER, SKIP, BROWSE, ERROR_PAGE, classify, linkWords, ALLOWED, urlPattern, addressWords, norm, stateInPage, FILE_EXT, TIME_WORDS };

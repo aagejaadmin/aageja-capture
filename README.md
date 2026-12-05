@@ -4,6 +4,15 @@ Server side of the **Screenshot Library Builder** agent. Signs in to a product's
 
 Separate from content-api so a browser's memory use never touches content production.
 
+## Fewer repeats, pages that did not load, and a browser sites accept (1.14.0)
+
+- **The browser:** the full Chromium (Playwright's `chromium` channel) with the flag that tells pages the browser is automated turned off. 1.13.0 used Playwright's headless build with that flag on, and Cloudflare's check on Make's sign-in page refused it (1 Dec 2026). `CAPTURE_HEADED=1` runs the browser with a window on a virtual screen (Xvfb), closer still to a person's browser. If the virtual screen or the full Chromium cannot start, the service falls back and says so in its log.
+- **Repeats:** a menu, list or panel opened on top of a page, and a dialog, are judged by their own content. Exactly the same content as one already captured, on any page, is not kept again: for a dialog its name, controls and words; for something opened on a page, the headings, controls and text on screen that were not on screen before the click, with nothing taken away. Times in words ("an hour ago") count as the same. A walk screenshot that is the same picture as one already kept of the same page address (fewer than 0.05% of the pixels of a quarter-size grey copy differ by more than 24 grey levels) is not kept, but what is on it is still opened. A tab, or a page whose content changed, is judged as in 1.13.0.
+- **Pages that did not load:** a page with no text of its own and no large picture is given up to 19 seconds. If a loading sign is still showing then (bars 2 pixels high included), it is not kept and nothing on it is opened; the report names it and the requests the browser refused while it was open. A page that is only sparse is kept, as before.
+- **Error pages:** "encountered an error" is an error message, and a page that is little more than one (120 characters of its own text or fewer) is not kept wherever the message sits.
+- **Refused requests** are listed with the reason: the rule, the word, and for GraphQL the operation names (never the body or its values).
+- **Picture links for live captures:** each screen in `/capture/status` has a `shot_url`, as documents have since 1.12.0, so the agent can describe live screenshots from the picture (agent config v1.7.0).
+
 ## The user signs in themselves (1.13.0)
 
 - **What:** `/capture/start` with `"sign_in": "self"` and no username or password. The service opens the environment address, and the user signs in on the platform's own page, shown live from the capture's browser (`signin.js`), then clicks Done. The capture carries on in that browser. Covers verification codes, phone approvals, single sign-on and "Just a moment…" checks.
@@ -99,6 +108,7 @@ Each rule reads what any website has (menus, tabs, breadcrumbs, headings), never
   - `CAPTURE_ALLOW_LOCAL`: never set on Railway. Set to `1` only on a test machine, to allow `http://` and local addresses.
   - `CAPTURE_CONCURRENCY`: optional. Defaults to 10. Captures that run at the same time.
   - `SIGNIN_WAIT_MINUTES`: optional. Defaults to 10. How long a capture waits for a user who signs in themselves (1.13.0).
+  - `CAPTURE_HEADED`: optional. `1` runs the browser with a window on a virtual screen (Xvfb) (1.14.0). Leave unset unless a site's bot check still refuses the browser.
   - `WORK_DIR`: optional. Defaults to `<volume>/capture` when a volume is attached, else `/tmp/capture`.
   - `GITHUB_TOKEN`: no longer used from 1.3.0. Delete it.
 - Railway does not redeploy on a variable change by itself. Click the "Changes" badge to deploy.
@@ -112,7 +122,7 @@ Each rule reads what any website has (menus, tabs, breadcrumbs, headings), never
 | `POST /capture/start` | yes | `{ product, client, environment_url, username, password, targets, click_level, continue_from, mask_words }` → `{ job_id, status_url }`. Username and password: both, or neither for an address that opens without signing in. `sign_in`: `self` (1.13.0) with no username or password, for the user to sign in themselves. `targets` blank: walk the product. `click_level`: `links` (default), `buttons` or `all`. Documents (1.11.0): `{ product, client, documents, mask_words }`, `documents` an array of up to 10 PDF links (or one per line); the environment fields are not read. |
 | `GET /capture/status/:id` | yes | Progress, then `screens[]`, `ai_input` (page text for the description step), `report_md`, `not_captured[]`. With `sign_in` self: `sign_in_url` while `status` is `sign_in` (1.13.0). |
 | `GET /capture/image/:id/:folder/:file` | yes | A captured image, for preview |
-| `GET /shot/:id/:token/:folder/:file` | no | A documents capture's screenshot (1.12.0), by the capture's own random picture token, for the agent's description step (Analyze Image cannot send a key). Given as each screen's `shot_url` in `/capture/status` for documents only. Works only while the capture is `captured`: it stops once the library is saved, or when the capture expires. |
+| `GET /shot/:id/:token/:folder/:file` | no | A capture's screenshot (1.12.0; live captures too from 1.14.0), by the capture's own random picture token, for the agent's description step (Analyze Image cannot send a key). Given as each screen's `shot_url` in `/capture/status`. Works only while the capture is `captured`: it stops once the library is saved, or when the capture expires. |
 | `GET /signin/:id/:key` and `/frame`, `POST /input`, `POST /done` | no | The page where the user signs in themselves (1.13.0), by the sign-in link's own key. Works only while that capture waits for sign-in. |
 | `POST /capture/finalize/:id` | yes | Body: the description step's output as plain text, or `{ descriptions }` → `{ library_url, download_url, expires, summary_md, images[] }` |
 | `GET /library/:token/library.json`, `/screenshots.zip`, `/screenshots.pdf`, `/<folder>/<file>.png` | no | The library, until it expires. Nothing else is served. |
