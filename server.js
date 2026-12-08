@@ -1,6 +1,16 @@
 #!/usr/bin/env node
 /**
- * AaGeJa Capture Service — v1.14.2 (December 2026)
+ * AaGeJa Capture Service — v1.14.3 (December 2026)
+ *
+ * v1.14.3 — the progress check answers in a few lines while a capture runs
+ *   - While a capture is queued, running or waiting for sign-in,
+ *     /capture/status answers only what the agent's waiting screens show:
+ *     the status, status_line, progress, the counts, sign_in_url and the
+ *     error. Until 1.14.2 every check sent the whole record (every screen's
+ *     page text, the request log; up to about 700 KB near 100 screenshots),
+ *     and the agent's Next on Still Capturing spun on each check. Once a
+ *     capture is captured, failed or done, the answer is the whole record,
+ *     as before. Nothing else changes. server.js briefJob.
  *
  * v1.14.2 — Sigma's data model pages load; an error page in big text is caught
  *   - In a GraphQL operation name sent without its query text, a toggle word
@@ -499,7 +509,7 @@ const png = require('./png-meta');
 const zip = require('./zip');
 const { signInPageHtml, signInEndedHtml } = require('./signin');
 
-const VERSION = '1.14.2';
+const VERSION = '1.14.3';
 const PORT = process.env.PORT || 3000;
 const CAPTURE_KEY = process.env.CAPTURE_KEY || '';
 const VOLUME = process.env.RAILWAY_VOLUME_MOUNT_PATH || '';
@@ -913,6 +923,28 @@ function publicJob(job, req) {
     background: job.background,
     library: job.library || null,
     walk: job.walk ? { level: job.walk.level, mode: job.walk.mode, stopped: job.walk.stopped, tried: job.walk.tried, unchanged: job.walk.nochange, same: job.walk.same || 0, error_pages: Object.keys(job.walk.errors || {}).length, not_loaded: Object.keys(job.walk.unloaded || {}).length, not_reached: job.walk.left, failed: job.walk.failed } : null,
+  };
+}
+
+/**
+ * The progress check while a capture is queued, running or waiting for
+ * sign-in (1.14.3): only what the agent's waiting screens and routers read.
+ * The whole record (publicJob) comes once the capture has finished.
+ */
+const BRIEF_STATUSES = new Set(['queued', 'running', 'sign_in']);
+function briefJob(job, req) {
+  return {
+    job_id: job.id,
+    status: job.status,
+    stage: job.stage,
+    queue_position: job.status === 'queued' ? queue.indexOf(job) + 1 : 0,
+    status_line: statusLine(job),
+    ...(job.sign_in === 'self' ? { sign_in: 'self', sign_in_url: signInUrl(job, req) } : {}),
+    progress: job.progress,
+    mode: job.mode === 'documents' ? 'documents' : job.targets.length ? 'list' : 'walk',
+    captured_count: job.screens.length,
+    not_captured_count: job.not_captured.length,
+    error: job.error || null,
   };
 }
 
@@ -1516,7 +1548,7 @@ const server = http.createServer(async (req, res) => {
       if (m) {
         const job = jobs.get(m[2]);
         if (!job) return send(res, 404, { error: 'No capture with that id. Captures are kept for 24 hours.' });
-        if (req.method === 'GET' && m[1] === 'status') return send(res, 200, publicJob(job, req));
+        if (req.method === 'GET' && m[1] === 'status') return send(res, 200, BRIEF_STATUSES.has(job.status) ? briefJob(job, req) : publicJob(job, req));
         if (req.method === 'POST' && m[1] === 'finalize') return await finalize(req, res, job);
       }
     }

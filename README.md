@@ -13,6 +13,8 @@ Separate from content-api so a browser's memory use never touches content produc
 - **Refused requests** are listed with the reason: the rule, the word, and for GraphQL the operation names (never the body or its values).
 - **Picture links for live captures:** each screen in `/capture/status` has a `shot_url`, as documents have since 1.12.0, so the agent can describe live screenshots from the picture (agent config v1.7.0).
 
+**1.14.3:** while a capture is queued, running or waiting for sign-in, `/capture/status` answers only the status, `status_line`, `progress`, the counts, `sign_in_url` and `error`: a few hundred bytes instead of the whole record (up to about 700 KB near 100 screenshots), which made the agent's Next on Still Capturing spin. Once the capture is captured, failed or done, the answer is the whole record, as before.
+
 **1.14.2:** in a GraphQL operation name sent without its query text, like, follow, vote, rate, favorite and bookmark (and their un- forms) count only as the name's first word (`LikePost`, `unfollowTraining` are still refused); inside a name they describe something else, as in Sigma's `WorkbookScheduledMaterializationsWorkbookLikeV2`, which loads a data model. Every other write word counts anywhere in a name. A page whose biggest bold text is the site's error message is not kept (Sigma's "We've encountered an error!").
 
 ## The user signs in themselves (1.13.0)
@@ -124,7 +126,7 @@ Each rule reads what any website has (menus, tabs, breadcrumbs, headings), never
 |---|---|---|
 | `GET /health` | no | Status |
 | `POST /capture/start` | yes | `{ product, client, environment_url, username, password, targets, click_level, continue_from, mask_words }` → `{ job_id, status_url }`. Username and password: both, or neither for an address that opens without signing in. `sign_in`: `self` (1.13.0) with no username or password, for the user to sign in themselves. `targets` blank: walk the product. `click_level`: `links` (default), `buttons` or `all`. Documents (1.11.0): `{ product, client, documents, mask_words }`, `documents` an array of up to 10 PDF links (or one per line); the environment fields are not read. |
-| `GET /capture/status/:id` | yes | Progress, then `screens[]`, `ai_input` (page text for the description step), `report_md`, `not_captured[]`. With `sign_in` self: `sign_in_url` while `status` is `sign_in` (1.13.0). |
+| `GET /capture/status/:id` | yes | While queued, running or waiting for sign-in: `status`, `status_line`, `progress` and the counts only (1.14.3). Once finished: `screens[]`, `ai_input` (page text for the description step), `report_md`, `not_captured[]`. With `sign_in` self: `sign_in_url` while `status` is `sign_in` (1.13.0). |
 | `GET /capture/image/:id/:folder/:file` | yes | A captured image, for preview |
 | `GET /shot/:id/:token/:folder/:file` | no | A capture's screenshot (1.12.0; live captures too from 1.14.0), by the capture's own random picture token, for the agent's description step (Analyze Image cannot send a key). Given as each screen's `shot_url` in `/capture/status`. Works only while the capture is `captured`: it stops once the library is saved, or when the capture expires. |
 | `GET /signin/:id/:key` and `/frame`, `POST /input`, `POST /done` | no | The page where the user signs in themselves (1.13.0), by the sign-in link's own key. Works only while that capture waits for sign-in. |
