@@ -23,6 +23,8 @@ Separate from content-api so a browser's memory use never touches content produc
 - **Not shown:** a sign-in that opens a new window (it is closed, as always; the page says so). Password-manager autofill does not reach the live picture; copy and paste does.
 - Library Ready's "Change the sandbox password" step shows only when a password was entered.
 
+**1.14.1:** the sign-in page tells the user to go back to the agent and click **Next** (the agent's button), not Continue. Text only.
+
 ## Screenshots from documents (1.11.0)
 
 **1.12.0:** each documents screen in `/capture/status` has a `shot_url` the agent's Analyze Image block opens, so descriptions are written from the picture, not only from the text read on it. Live captures are unchanged.

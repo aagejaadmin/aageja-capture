@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 /**
- * AaGeJa Capture Service — v1.14.0 (December 2026)
+ * AaGeJa Capture Service — v1.14.1 (December 2026)
+ *
+ * v1.14.1 — the sign-in page says Next
+ *   - The sign-in page told the user to go back to the agent and click
+ *     Continue; the agent's button is labelled Next (Screenshot Library
+ *     Builder config v1.7.1). The five messages in signin.js now say Next:
+ *     after Done, on a page whose sign-in already ended or timed out, and
+ *     on a link that has ended. Text only; nothing else changes.
  *
  * v1.14.0 — fewer repeats, pages that did not load, and a browser sites accept
  *   - The browser is the full Chromium with the flag that tells pages it is
@@ -477,7 +484,7 @@ const png = require('./png-meta');
 const zip = require('./zip');
 const { signInPageHtml, signInEndedHtml } = require('./signin');
 
-const VERSION = '1.14.0';
+const VERSION = '1.14.1';
 const PORT = process.env.PORT || 3000;
 const CAPTURE_KEY = process.env.CAPTURE_KEY || '';
 const VOLUME = process.env.RAILWAY_VOLUME_MOUNT_PATH || '';

@@ -100,7 +100,7 @@ async function liveSignIn(job, page, size, helpers) {
     }
     ended = true;
     finish();
-    return { ok: true, message: 'Signed in. Go back to the agent and click Continue.' };
+    return { ok: true, message: 'Signed in. Go back to the agent and click Next.' };
   });
 
   job._signin = s;
@@ -194,7 +194,7 @@ function signInPageHtml(job, nonce) {
 function signInEndedHtml(nonce) {
   return head('Sign-in link ended', nonce) + '<body>' +
     '<div class="head"><div class="wrap">' + brand + '<h1>This sign-in link has ended</h1></div></div>' +
-    '<div class="body wrap"><div class="end">The capture already has its sign-in, or the time to sign in ran out. Go back to the agent and click Continue to see where your capture is.</div></div>' +
+    '<div class="body wrap"><div class="end">The capture already has its sign-in, or the time to sign in ran out. Go back to the agent and click Next to see where your capture is.</div></div>' +
     '</body></html>';
 }
 
@@ -218,7 +218,7 @@ const VIEWER_JS = `
   function poll() {
     if (over) return;
     fetch(BASE + '/frame?seq=' + seq, { cache: 'no-store' }).then(function (r) {
-      if (r.status === 404) { end('This sign-in link has ended. Go back to the agent and click Continue.', 'warn'); return null; }
+      if (r.status === 404) { end('This sign-in link has ended. Go back to the agent and click Next.', 'warn'); return null; }
       var l = r.headers.get('X-Left'); if (l) left.textContent = minutes(Number(l));
       if (r.headers.get('X-Popup') === '1' && !msg.textContent) say('The sign-in opened a new window, which this page cannot show. Use the site\\'s own email-and-password sign-in if it has one.', 'warn');
       if (r.status !== 200) return null;
@@ -239,7 +239,7 @@ const VIEWER_JS = `
     var ev = queue.shift();
     while (ev.type === 'text' && queue.length && queue[0].type === 'text' && (ev.text + queue[0].text).length <= 500) ev.text += queue.shift().text;
     fetch(BASE + '/input', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ev) })
-      .then(function (r) { if (r.status === 404) end('This sign-in link has ended. Go back to the agent and click Continue.', 'warn'); })
+      .then(function (r) { if (r.status === 404) end('This sign-in link has ended. Go back to the agent and click Next.', 'warn'); })
       .catch(function () {}).then(function () { sending = false; send(); });
   }
   function push(ev) { if (over) return; queue.push(ev); send(); }
@@ -278,7 +278,7 @@ const VIEWER_JS = `
     fetch(BASE + '/done', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
       .then(function (r) { return r.status === 404 ? { ok: false, ended: true } : r.json(); })
       .then(function (r) {
-        if (r.ended) return end('This sign-in link has ended. Go back to the agent and click Continue.', 'warn');
+        if (r.ended) return end('This sign-in link has ended. Go back to the agent and click Next.', 'warn');
         if (r.ok) return end(r.message);
         done.disabled = false; say(r.message, 'warn');
       })
