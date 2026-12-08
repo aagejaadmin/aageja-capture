@@ -799,6 +799,8 @@ const splitWords = (t) => String(t || '').replace(/([a-z0-9])([A-Z])/g, '$1 $2')
 const WRITE = /\b(delete|remove|unfollow|follow|unlike|like|favou?rite|unfavou?rite|bookmark|unbookmark|vote|upvote|downvote|rate|save|update|upsert|create|insert|submit|approve|reject|decline|assign|unassign|enrol+|enroll|archive|unarchive|execute|publish|unpublish|send|upload|import|withdraw|cancel|mark|add|set|join|pin|unpin|post\s+changes|change\s+status|move|copy|merge|reset|revoke|deactivate|activate|complete)\b/i;
 // Words that look like writes but read: "auto complete" (search suggestions).
 const READ_PHRASE = /\bauto\s+complete\b/gi;
+// Toggle words: in a GraphQL operation name they count only as its first word (1.14.2).
+const TOGGLE_WORD = /^(unlike|like|unfollow|follow|unfavou?rite|favou?rite|unbookmark|bookmark|upvote|downvote|vote|rate)$/;
 
 /**
  * Why a request would write data, in a few words for the run report, or ''.
@@ -815,6 +817,24 @@ function writesData(r) {
   const words = (t) => splitWords(t).replace(READ_PHRASE, ' ');
   // The write word found, lower case, or ''.
   const hit = (t) => { const x = WRITE.exec(words(t)); return x ? x[1].toLowerCase().replace(/\s+/g, ' ') : ''; };
+  // 1.14.2: in a GraphQL operation name, a toggle word (like, follow, vote,
+  // rate, favorite, bookmark and their un- forms) counts only as the name's
+  // first word, the action: LikePost, unfollowTraining. Inside a name it
+  // names something else: Sigma loads a data model with
+  // WorkbookScheduledMaterializationsWorkbookLikeV2 and
+  // WorkbookTranslationQueryWorkbookLikeV2 ("workbook-like" documents), and
+  // refusing them left Sigma's error page (8 Dec 2026). Every other write word
+  // counts anywhere in the name, as before.
+  const opHit = (t) => {
+    const w = words(t).trim();
+    const re = new RegExp(WRITE.source, 'gi');
+    for (let x = re.exec(w); x; x = re.exec(w)) {
+      const word = x[1].toLowerCase().replace(/\s+/g, ' ');
+      if (TOGGLE_WORD.test(word) && x.index > 0) continue;
+      return word;
+    }
+    return '';
+  };
   let p = u.pathname;
   try { p = decodeURIComponent(p); } catch (_) {}
   let h = hit(p);
@@ -845,7 +865,7 @@ function writesData(r) {
       if (o && typeof o.query === 'string' && /^\s*(#[^\n]*\n\s*)*mutation\b/.test(o.query)) return 'GraphQL mutation' + (n ? ' ' + n : '') + others(o);
       if (o && typeof o.query === 'string' && /\bmutation\s+[A-Za-z_]/.test(o.query) && !/\bquery\s+[A-Za-z_{(]/.test(o.query)) return 'GraphQL mutation' + (n ? ' ' + n : '') + others(o);
       if (o && !o.query && o.operationName) {
-        h = hit(o.operationName);
+        h = opHit(o.operationName);
         if (h) return 'GraphQL operation ' + n + ' sent without its query text; its name has the word "' + h + '"' + others(o);
       }
     }
@@ -1271,7 +1291,11 @@ async function runCapture(job, creds, outDir) {
         // A listed page that shows the site's error message is not kept: it
         // goes in Not captured, and the walk opens nothing on it. From 1.14.0
         // also a page that is little more than the message, wherever it sits.
+        // From 1.14.2 also a message in the page's biggest bold text (Sigma's
+        // "We've encountered an error!" is not a heading, and a grid of
+        // "Error" cells behind it makes the page too long for the 1.14.0 check).
         if (W.ERROR_PAGE.test([facts.h1, facts.title, ...(facts.headings || []).slice(0, 3)].join(' | ')) ||
+          W.ERROR_PAGE.test(facts.big || '') ||
           (facts.body_text <= 120 && W.ERROR_PAGE.test(facts.main_text))) {
           throw new CaptureError('The page showed the site\'s error message, so it was not kept.');
         }
@@ -1730,7 +1754,8 @@ async function runCapture(job, creds, outDir) {
           if (!s.dialog) {
             // A page that is little more than the site's error message, the
             // message anywhere on it, not only in a heading (1.14.0).
-            if (facts.body_text <= 120 && W.ERROR_PAGE.test(facts.main_text)) {
+            // From 1.14.2 also the message as the page's biggest bold text.
+            if ((facts.body_text <= 120 && W.ERROR_PAGE.test(facts.main_text)) || W.ERROR_PAGE.test(facts.big || '')) {
               tally(w.errors, st.trail.join(' > ') || 'Home');
               return;
             }

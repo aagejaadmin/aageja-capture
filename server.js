@@ -1,6 +1,21 @@
 #!/usr/bin/env node
 /**
- * AaGeJa Capture Service — v1.14.1 (December 2026)
+ * AaGeJa Capture Service — v1.14.2 (December 2026)
+ *
+ * v1.14.2 — Sigma's data model pages load; an error page in big text is caught
+ *   - In a GraphQL operation name sent without its query text, a toggle word
+ *     (like, follow, vote, rate, favorite, bookmark and their un- forms)
+ *     counts only as the name's first word: LikePost, unfollowTraining are
+ *     still refused. Sigma loads a data model with
+ *     WorkbookScheduledMaterializationsWorkbookLikeV2 and
+ *     WorkbookTranslationQueryWorkbookLikeV2; 1.14.0 refused them and Sigma
+ *     showed its error page (run of 8 Dec 2026, 10 requests refused). Every
+ *     other write word counts anywhere in a name, as before. capture.js
+ *     writesData.
+ *   - A page whose biggest bold text is the site's error message is not kept
+ *     (Sigma's "We've encountered an error!" is not a heading, and a grid of
+ *     "Error" cells behind it made the page too long for the 1.14.0 check;
+ *     that page was kept as the run's only screenshot). Walk and listed pages.
  *
  * v1.14.1 — the sign-in page says Next
  *   - The sign-in page told the user to go back to the agent and click
@@ -484,7 +499,7 @@ const png = require('./png-meta');
 const zip = require('./zip');
 const { signInPageHtml, signInEndedHtml } = require('./signin');
 
-const VERSION = '1.14.1';
+const VERSION = '1.14.2';
 const PORT = process.env.PORT || 3000;
 const CAPTURE_KEY = process.env.CAPTURE_KEY || '';
 const VOLUME = process.env.RAILWAY_VOLUME_MOUNT_PATH || '';

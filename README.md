@@ -13,6 +13,8 @@ Separate from content-api so a browser's memory use never touches content produc
 - **Refused requests** are listed with the reason: the rule, the word, and for GraphQL the operation names (never the body or its values).
 - **Picture links for live captures:** each screen in `/capture/status` has a `shot_url`, as documents have since 1.12.0, so the agent can describe live screenshots from the picture (agent config v1.7.0).
 
+**1.14.2:** in a GraphQL operation name sent without its query text, like, follow, vote, rate, favorite and bookmark (and their un- forms) count only as the name's first word (`LikePost`, `unfollowTraining` are still refused); inside a name they describe something else, as in Sigma's `WorkbookScheduledMaterializationsWorkbookLikeV2`, which loads a data model. Every other write word counts anywhere in a name. A page whose biggest bold text is the site's error message is not kept (Sigma's "We've encountered an error!").
+
 ## The user signs in themselves (1.13.0)
 
 - **What:** `/capture/start` with `"sign_in": "self"` and no username or password. The service opens the environment address, and the user signs in on the platform's own page, shown live from the capture's browser (`signin.js`), then clicks Done. The capture carries on in that browser. Covers verification codes, phone approvals, single sign-on and "Just a moment…" checks.
